@@ -1,0 +1,149 @@
+/**
+ * Runs the champion in the browser: downloads its weights, owns the game,
+ * and picks each move with expectimax search. Also runs benchmarks.
+ */
+import { canMove, maxExp, move, newGame, spawn, tileValue } from "../src/core/board.ts";
+import { decodeChunk } from "../src/core/codec.ts";
+import { NTupleNet, type NetSpec } from "../src/core/ntuple.ts";
+import { Rng } from "../src/core/rng.ts";
+import { Searcher } from "../src/core/search.ts";
+
+interface Manifest {
+  ready: boolean;
+  gen: number;
+  net: NetSpec;
+  chunks: number;
+  chunkFloats: number;
+  fill: number;
+}
+
+type In =
+  | { type: "load"; hint: number }
+  | { type: "new"; seed: number }
+  | { type: "step"; timeMs: number }
+  | { type: "bench"; games: number; timeMs: number; seed: number };
+
+const post = (msg: unknown, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(msg, transfer);
+
+let net: NTupleNet | null = null;
+let searcher: Searcher | null = null;
+let gen = 0;
+
+const board = new Uint8Array(16);
+const after = new Uint8Array(16);
+let rng = new Rng(1);
+let score = 0;
+let moves = 0;
+let over = false;
+
+/** hint: the champion generation the page expects; it keys the edge cache, so a new champion is never hidden by a stale manifest. */
+async function load(hint: number): Promise<void> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const res = await fetch(`/api/weights/manifest?v=${hint}${attempt ? `-${attempt}` : ""}`, { cache: "no-store" });
+    if (!res.ok) throw new Error(`manifest ${res.status}`);
+    const m = (await res.json()) as Manifest;
+    if (!m.ready) {
+      post({ type: "none" });
+      return;
+    }
+    if (net && gen === m.gen) {
+      post({ type: "ready", gen });
+      return;
+    }
+    const size = m.net.tuples.reduce((s, t) => s + 16 ** t.length, 0);
+    const w = new Float32Array(size);
+    if (m.fill) w.fill(m.fill);
+    let done = 0;
+    let stale = false;
+    const queue = Array.from({ length: m.chunks }, (_, i) => i);
+    const worker = async () => {
+      for (let i = queue.shift(); i !== undefined && !stale; i = queue.shift()) {
+        const r = await fetch(`/api/weights/${m.gen}/${i}`);
+        if (r.status === 410) {
+          stale = true;
+          return;
+        }
+        if (!r.ok) throw new Error(`chunk ${i}: ${r.status}`);
+        decodeChunk(await r.arrayBuffer(), w, i);
+        post({ type: "progress", done: ++done, total: m.chunks });
+      }
+    };
+    await Promise.all([worker(), worker(), worker(), worker()]);
+    if (stale) continue; // a newer champion landed mid-download
+    net = new NTupleNet(m.net, w);
+    searcher = new Searcher(net, 20);
+    gen = m.gen;
+    post({ type: "ready", gen });
+    return;
+  }
+  throw new Error("the champion kept changing during download");
+}
+
+function state(extra: Record<string, unknown> = {}) {
+  return { type: "state", board: Array.from(board), score, moves, maxTile: tileValue(maxExp(board)), over, ...extra };
+}
+
+function start(seed: number): void {
+  rng = new Rng(seed);
+  newGame(board, rng);
+  score = 0;
+  moves = 0;
+  over = !canMove(board);
+  searcher?.clear();
+  post(state({ fresh: true }));
+}
+
+function step(timeMs: number): void {
+  if (!searcher || over) return;
+  const t0 = performance.now();
+  const r = searcher.search(board, { maxDepth: 7, timeMs });
+  if (r.dir < 0) {
+    over = true;
+    post(state({ dir: -1 }));
+    return;
+  }
+  const before = Array.from(board);
+  score += move(board, r.dir, after);
+  board.set(after);
+  let spawnAt = -1;
+  const empty: number[] = [];
+  for (let i = 0; i < 16; i++) if (board[i] === 0) empty.push(i);
+  if (spawn(board, rng)) for (const i of empty) if (board[i] !== 0) spawnAt = i;
+  moves++;
+  over = !canMove(board);
+  post(state({ before, dir: r.dir, values: r.values, depth: r.depth, nodes: r.nodes, ms: performance.now() - t0, spawnAt }));
+}
+
+function bench(games: number, timeMs: number, seed: number): void {
+  if (!searcher) return;
+  const b = new Uint8Array(16);
+  const a = new Uint8Array(16);
+  const results: { score: number; tile: number }[] = [];
+  for (let g = 0; g < games; g++) {
+    const r = new Rng(seed + g * 7919);
+    newGame(b, r);
+    let s = 0;
+    searcher.clear();
+    for (;;) {
+      const res = searcher.search(b, { maxDepth: 7, timeMs });
+      if (res.dir < 0) break;
+      s += move(b, res.dir, a);
+      b.set(a);
+      spawn(b, r);
+    }
+    results.push({ score: s, tile: tileValue(maxExp(b)) });
+    post({ type: "bench", done: g + 1, games, results });
+  }
+}
+
+self.onmessage = (e: MessageEvent<In>) => {
+  const m = e.data;
+  try {
+    if (m.type === "load") load(m.hint).catch((err) => post({ type: "error", message: String(err?.message ?? err) }));
+    else if (m.type === "new") start(m.seed);
+    else if (m.type === "step") step(m.timeMs);
+    else if (m.type === "bench") bench(m.games, m.timeMs, m.seed);
+  } catch (err) {
+    post({ type: "error", message: String((err as Error)?.message ?? err) });
+  }
+};

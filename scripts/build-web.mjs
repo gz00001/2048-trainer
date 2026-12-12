@@ -1,0 +1,16 @@
+// Bundles the dashboard into public/, which wrangler serves as static assets.
+import { build } from "esbuild";
+import { copyFile, mkdir, rm } from "node:fs/promises";
+
+const out = "public";
+await rm(out, { recursive: true, force: true });
+await mkdir(out, { recursive: true });
+
+const common = { bundle: true, minify: true, sourcemap: false, target: "es2022", logLevel: "warning" };
+await Promise.all([
+  build({ ...common, entryPoints: ["web/app.ts"], outfile: `${out}/app.js`, format: "esm" }),
+  build({ ...common, entryPoints: ["web/play-worker.ts"], outfile: `${out}/play-worker.js`, format: "esm" }),
+  build({ ...common, entryPoints: ["web/styles.css"], outfile: `${out}/styles.css` }),
+  copyFile("web/index.html", `${out}/index.html`),
+]);
+console.log("built public/");

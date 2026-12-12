@@ -1,0 +1,37 @@
+# 2048 Trainer
+
+A 2048 bot that teaches itself on a Cloudflare Durable Object, one generation at a time, and never uses more than 80% of the daily allowance.
+
+Live: https://2048-trainer.smellslikesunshine.workers.dev
+
+## How it works
+
+- **The player** is an n-tuple network: 8 five-cell patterns, each looked up under all 8 rotations and reflections of the board (33.5 MB of weights).
+- **Training** is afterstate TD(0) learning. The bot plays practice games against itself and updates the weights backward over each finished game.
+- **Generations.** Each generation trains for at least 500,000 moves. Then it plays the same 128 test games every generation plays, with no lookahead. It becomes champion only if its average beats the current champion's. After 4 generations without a new champion, the learning rate halves.
+- **The budget.** The trainer wakes on an alarm roughly every second and does a few milliseconds of work each time. It spaces the alarms so the day's requests, compute time and storage writes stay under 80% of the plan's limits. Once a limit is reached, it saves and sleeps until midnight UTC.
+- **The dashboard** downloads the champion's weights into your browser. There it plays with expectimax search, which looks a few tile spawns ahead and plays much stronger than the test games show.
+
+## Commands
+
+```
+npm install
+npm test             # engine and learner tests
+npm run bench -- --net n5x8 --seconds 120   # local learning curve
+npm run dev          # local trainer and dashboard on http://localhost:8787
+npm run deploy       # build the dashboard and deploy
+node scripts/status.mjs                      # live trainer summary
+```
+
+## Settings
+
+Variables, set in `wrangler.jsonc` or with `wrangler deploy --var NAME:value`:
+
+- `PLAN`: `free` (default) or `paid`. On the paid plan, each day gets 80% of a thirtieth of the monthly allowance, and each alarm runs up to 4 seconds.
+- `BUDGET_FRACTION`: the share of the allowance the trainer may use, 0.8 by default.
+- `UNITS`: work units per alarm. On the free plan it defaults to 2,400, about 3 ms of CPU, which leaves room under the 10 ms limit.
+
+Optional secrets, set with `wrangler secret put <NAME>`:
+
+- `ADMIN_TOKEN`: turns on `POST /api/admin/{pause,resume,budget,reset,save}` with `Authorization: Bearer <token>`. Without it, every admin route returns 401.
+- `CF_API_TOKEN` and `CF_ACCOUNT_ID`: let the trainer count your other Workers and Durable Objects against the same 80%. Without them it counts only its own usage. The token needs Account Analytics read access.

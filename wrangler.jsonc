@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "2048-trainer",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*"]
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "TRAINER", "class_name": "Trainer" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Trainer"] }],
+  "triggers": { "crons": ["*/30 * * * *"] },
+  "vars": {
+    // "free" or "paid". scripts/deploy.mjs detects the plan and sets this.
+    "PLAN": "free",
+    // Share of the plan's daily allowance the whole account may use.
+    "BUDGET_FRACTION": "0.8"
+  },
+  "observability": { "enabled": true, "head_sampling_rate": 0.01 }
+}

@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>2048 Trainer: a bot that teaches itself on Cloudflare</title>
+  <meta name="description" content="Watch a 2048 bot play while it trains itself, one generation at a time, on a Cloudflare Durable Object.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geologica:wght,CRSV,SHRP@200..500,0,0..100&display=swap">
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="bar">
+    <div class="container bar-in">
+      <a class="mark" href="/" aria-label="2048 Trainer home">2048 Trainer</a>
+      <p class="bar-status" id="bar-status" aria-live="polite">Connecting to the trainer</p>
+    </div>
+  </header>
+
+  <main class="container console">
+    <section class="play" aria-labelledby="play-title">
+      <div class="play-head">
+        <h1 id="play-title">The champion, playing</h1>
+        <p class="play-sub" id="play-sub">Loads once the first generation finishes its evaluation.</p>
+      </div>
+
+      <dl class="readout">
+        <div><dt>Score</dt><dd class="num" id="g-score">0</dd></div>
+        <div><dt>Best tile</dt><dd class="num" id="g-max">0</dd></div>
+        <div><dt>Moves</dt><dd class="num" id="g-moves">0</dd></div>
+        <div><dt>Lookahead</dt><dd class="num" id="g-depth">0<span class="u"> moves</span></dd></div>
+      </dl>
+
+      <div class="board-wrap ticks">
+        <div class="board" id="board" role="img" aria-label="Game board"></div>
+        <div class="board-state" id="board-state" data-state="loading">
+          <p id="board-msg">Connecting to the trainer</p>
+          <div class="meter" aria-hidden="true"><span id="board-meter"></span></div>
+        </div>
+      </div>
+
+      <div class="think" aria-labelledby="think-title">
+        <h2 id="think-title">What it expects from each move</h2>
+        <ol class="think-rows" id="think"></ol>
+      </div>
+
+      <div class="controls">
+        <button type="button" class="btn" id="play-btn" disabled>Play</button>
+        <button type="button" class="btn btn--quiet" id="new-btn" disabled>New game</button>
+        <fieldset class="seg" aria-describedby="think-help">
+          <legend>Think time per move</legend>
+          <input type="radio" name="think" id="t-1" value="0"><label for="t-1">Instant</label>
+          <input type="radio" name="think" id="t-2" value="25" checked><label for="t-2">25 ms</label>
+          <input type="radio" name="think" id="t-3" value="120"><label for="t-3">120 ms</label>
+          <input type="radio" name="think" id="t-4" value="500"><label for="t-4">500 ms</label>
+        </fieldset>
+        <p class="help" id="think-help">Longer thinking searches more spawns ahead and plays stronger.</p>
+      </div>
+    </section>
+
+    <section class="train" aria-labelledby="train-title">
+      <h2 id="train-title" class="visually-hidden">Training</h2>
+
+      <div class="stat ticks">
+        <p class="stat-label">Champion average score</p>
+        <p class="stat-fig num" id="champ-avg">Not yet</p>
+        <p class="stat-note" id="champ-note">Measured on the same fixed games every generation, with no lookahead.</p>
+      </div>
+
+      <figure class="chart">
+        <figcaption>
+          <span class="chart-title">Score by generation</span>
+          <span class="key"><span class="sw sw-gen"></span>each generation</span>
+          <span class="key"><span class="sw sw-champ"></span>champion</span>
+          <span class="chart-read num" id="chart-read"></span>
+        </figcaption>
+        <div class="chart-box" id="chart" role="img" aria-label="Average evaluation score for each generation"></div>
+      </figure>
+
+      <dl class="now" id="now">
+        <div><dt>In training</dt><dd class="num" id="n-gen">Generation 1</dd></div>
+        <div><dt>Doing</dt><dd id="n-phase">Starting</dd></div>
+        <div><dt>Games trained</dt><dd class="num" id="n-games">0</dd></div>
+        <div><dt>Speed</dt><dd class="num" id="n-speed">0<span class="u"> moves/s</span></dd></div>
+        <div><dt>Learning rate</dt><dd class="num" id="n-alpha">0.1</dd></div>
+        <div><dt>Recent games</dt><dd class="num" id="n-recent">None yet</dd></div>
+      </dl>
+      <div class="meter meter--wide" aria-hidden="true"><span id="n-meter"></span></div>
+
+      <div class="budget" aria-labelledby="budget-title">
+        <div class="budget-head">
+          <h3 id="budget-title">Today’s Cloudflare allowance</h3>
+          <p class="help" id="budget-note">Capped at 80% of the free daily limit.</p>
+        </div>
+        <ul class="bars" id="bars"></ul>
+      </div>
+    </section>
+
+    <section class="log" aria-labelledby="log-title">
+      <div class="log-head">
+        <h2 id="log-title">Generations</h2>
+        <p class="help">Each generation trains, then plays the same fixed set of games. It becomes champion only if it beats the last one.</p>
+      </div>
+      <div class="table-wrap" tabindex="0" aria-labelledby="log-title">
+        <table>
+          <thead><tr><th scope="col">Generation</th><th scope="col">Average</th><th scope="col">Median</th><th scope="col">Best game</th><th scope="col">Reached 2048</th><th scope="col">Reached 8192</th><th scope="col">Games trained</th><th scope="col">Result</th></tr></thead>
+          <tbody id="log-body"><tr><td colspan="8" class="empty">No generation has finished yet.</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="bench" aria-labelledby="bench-title">
+      <div class="bench-head">
+        <h2 id="bench-title">Benchmark it yourself</h2>
+        <p class="help">Plays full games in your browser with the current champion and reports how far it got. Nothing is sent back.</p>
+      </div>
+      <form class="bench-form" id="bench-form">
+        <label class="field">Games
+          <select name="games" id="b-games"><option>10</option><option selected>25</option><option>100</option></select>
+        </label>
+        <label class="field">Think time
+          <select name="think" id="b-think"><option value="0">Instant, no lookahead</option><option value="10" selected>10 ms per move</option><option value="50">50 ms per move</option><option value="200">200 ms per move</option></select>
+        </label>
+        <button type="submit" class="btn btn--quiet" id="bench-btn" disabled>Run benchmark</button>
+      </form>
+      <p class="bench-out num" id="bench-out" aria-live="polite"></p>
+    </section>
+  </main>
+
+  <footer class="container foot">
+    <p>Trained by temporal-difference learning on an n-tuple network, inside a Cloudflare Durable Object. The board plays with expectimax search in a worker in your browser.</p>
+    <noscript><p>The live board and charts need JavaScript.</p></noscript>
+  </footer>
+</body>
+</html>

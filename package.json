@@ -1,0 +1,22 @@
+{
+  "name": "2048-trainer",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "A 2048 bot that trains itself on a Cloudflare Durable Object, generation by generation, inside a daily usage budget.",
+  "scripts": {
+    "build:web": "node scripts/build-web.mjs",
+    "dev": "npm run build:web && wrangler dev",
+    "deploy": "npm run build:web && wrangler deploy",
+    "test": "node --test test/engine.test.ts",
+    "bench": "node scripts/bench.ts",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.node.json && tsc -p tsconfig.web.json"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20251201.0",
+    "@types/node": "^22.20.8",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.0",
+    "wrangler": "^4.50.0"
+  }
+}
