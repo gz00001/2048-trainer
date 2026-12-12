@@ -21,7 +21,19 @@ npm run bench -- --net n5x8 --seconds 120   # local learning curve
 npm run dev          # local trainer and dashboard on http://localhost:8787
 npm run deploy       # build the dashboard and deploy
 node scripts/status.mjs                      # live trainer summary
+npm run build:viewer # desktop progress window: viewer\bin\2048 Trainer.exe
 ```
+
+## Desktop viewer
+
+`viewer/Viewer.cs` is a small Windows app that polls the live trainer every 20 seconds
+(and stops while minimized). It shows the generation in progress, the champion, the test
+score chart, tile reach rates, today's budget and the trainer log. It builds with the C#
+compiler that ships with Windows, so there's no SDK to install. Pass a URL as the first argument to
+watch another deploy, or `--snapshot out.png [width height]` to render one frame to a file.
+
+The exe is unsigned. With Smart App Control on, Windows blocks unsigned programs it has
+no reputation for, and every rebuild counts as a new program.
 
 ## Settings
 

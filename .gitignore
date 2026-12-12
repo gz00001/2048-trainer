@@ -6,3 +6,4 @@ weights/
 *.log
 .claude/
 .hallmark/
+viewer/bin/

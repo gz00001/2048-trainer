@@ -6,6 +6,7 @@
   "description": "A 2048 bot that trains itself on a Cloudflare Durable Object, generation by generation, inside a daily usage budget.",
   "scripts": {
     "build:web": "node scripts/build-web.mjs",
+    "build:viewer": "powershell -NoProfile -ExecutionPolicy Bypass -File viewer/build.ps1",
     "dev": "npm run build:web && wrangler dev",
     "deploy": "npm run build:web && wrangler deploy",
     "test": "node --test test/engine.test.ts",
