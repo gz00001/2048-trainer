@@ -9,6 +9,7 @@
     "build:viewer": "powershell -NoProfile -ExecutionPolicy Bypass -File viewer/build.ps1",
     "dev": "npm run build:web && wrangler dev",
     "deploy": "npm run build:web && wrangler deploy",
+    "deploy:pages": "npm run build:web && cd pages && wrangler pages deploy --project-name 2048bot --branch main",
     "test": "node --test test/engine.test.ts",
     "bench": "node scripts/bench.ts",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.node.json && tsc -p tsconfig.web.json"

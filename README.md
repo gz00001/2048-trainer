@@ -2,7 +2,7 @@
 
 A 2048 bot that teaches itself on a Cloudflare Durable Object, one generation at a time, and never uses more than 80% of the daily allowance.
 
-Live: https://2048-trainer.smellslikesunshine.workers.dev
+Live: https://2048bot.pages.dev
 
 ## How it works
 
@@ -19,7 +19,8 @@ npm install
 npm test             # engine and learner tests
 npm run bench -- --net n5x8 --seconds 120   # local learning curve
 npm run dev          # local trainer and dashboard on http://localhost:8787
-npm run deploy       # build the dashboard and deploy
+npm run deploy       # build the dashboard and deploy the trainer Worker
+npm run deploy:pages # publish the dashboard at https://2048bot.pages.dev (pages/ forwards /api/* to the Worker)
 node scripts/status.mjs                      # live trainer summary
 npm run build:viewer # desktop progress window: viewer\bin\2048 Trainer.exe
 ```

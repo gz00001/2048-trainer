@@ -157,7 +157,7 @@ namespace TrainerViewer
 
     sealed class MainForm : Form
     {
-        public const string DefaultUrl = "https://2048-trainer.smellslikesunshine.workers.dev";
+        public const string DefaultUrl = "https://2048bot.pages.dev";
 
         // The status endpoint is edge-cached for 10 s and each miss costs the trainer one
         // Durable Object request, so poll gently and stop while minimized.

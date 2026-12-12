@@ -1,5 +1,5 @@
 // Prints a short summary of the live trainer: node scripts/status.mjs [url]
-const base = process.argv[2] ?? "https://2048-trainer.smellslikesunshine.workers.dev";
+const base = process.argv[2] ?? "https://2048bot.pages.dev";
 const j = await (await fetch(`${base}/api/status?t=${Date.now()}`)).json();
 console.log(JSON.stringify({
   mode: j.mode,
