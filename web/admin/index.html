@@ -78,7 +78,16 @@
         <p class="stat-label">Test games (the same 128 the trainer uses)</p>
         <p class="stat-fig num" id="t-avg">Not run</p>
         <p class="stat-note" id="t-note">Champion: loading.</p>
-        <ol class="ranking" id="ranking" aria-label="Top 10 models by test score"></ol>
+        <table class="ranking" id="ranking" aria-label="Top 10 models by test score"></table>
+      </div>
+
+      <div class="admin-look">
+        <label class="field" for="look">Lookahead on the site</label>
+        <div class="look-row">
+          <input type="range" id="look" min="0" max="5" step="1" value="0" aria-describedby="look-note" disabled>
+          <output class="num" id="look-out" for="look">Loading</output>
+        </div>
+        <p class="help" id="look-note">How long the bot thinks per move when it plays on the site. Test games stay at no lookahead. The trainer still raises it on its own after 10 generations with no new champion.</p>
       </div>
     </section>
   </main>

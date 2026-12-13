@@ -7,7 +7,7 @@
  */
 import { CHUNK_FLOATS, decodeChunk, encodeChunk } from "../../src/core/codec.ts";
 import { netSize, type NetSpec } from "../../src/core/ntuple.ts";
-import { DEFAULT_CONFIG } from "../../src/core/run.ts";
+import { DEFAULT_CONFIG, LOOKAHEAD_STEPS } from "../../src/core/run.ts";
 import { mixSeed } from "../../src/core/rng.ts";
 import { summarize, type EvalSummary, type GameResult } from "../../src/core/td.ts";
 import type { Played } from "./train-worker.ts";
@@ -140,7 +140,8 @@ async function unlock(pw: string): Promise<boolean> {
   sessionStorage.setItem("admin-pw", pw);
   $("gate").hidden = true;
   $("panel").hidden = false;
-  const info = (await r.json()) as { alpha: number | null };
+  const info = (await r.json()) as { alpha: number | null; lookahead: number | null };
+  showLookahead(info.lookahead);
   const cores = navigator.hardwareConcurrency || 4;
   // Empty while the trainer is busy (testing an upload); the champion's own rate fills it on load.
   $<HTMLInputElement>("alpha").value = info.alpha ? String(info.alpha) : "";
@@ -168,6 +169,45 @@ async function unlock(pw: string): Promise<boolean> {
   }
   return true;
 }
+
+/* ---------------------------------------------------- site lookahead */
+
+const lookText = (ms: number) => `${ms} ms a move`;
+
+function showLookahead(ms: number | null): void {
+  const slider = $<HTMLInputElement>("look");
+  slider.max = String(LOOKAHEAD_STEPS.length - 1);
+  if (ms == null) {
+    slider.disabled = true;
+    $("look-out").textContent = "Trainer busy";
+    return;
+  }
+  const i = LOOKAHEAD_STEPS.indexOf(ms);
+  slider.value = String(i < 0 ? 0 : i);
+  slider.disabled = false;
+  $("look-out").textContent = lookText(ms);
+}
+
+$("look").addEventListener("input", () => {
+  $("look-out").textContent = lookText(LOOKAHEAD_STEPS[Number($<HTMLInputElement>("look").value)]);
+});
+
+$("look").addEventListener("change", async () => {
+  const slider = $<HTMLInputElement>("look");
+  const ms = LOOKAHEAD_STEPS[Number(slider.value)];
+  slider.disabled = true;
+  try {
+    const r = await admin("lookahead", JSON.stringify({ ms }));
+    if (!r.ok) throw new Error(await r.text());
+    const st = (await r.json()) as { run?: { lookahead?: { ms: number } } | null };
+    showLookahead(st.run?.lookahead?.ms ?? ms);
+    say(`The bot on the site now thinks ${lookText(ms)}.`);
+  } catch (err) {
+    say(`Lookahead not changed: ${(err as Error).message}`);
+    const c = await admin("check").then((x) => x.json()).catch(() => null);
+    showLookahead((c as { lookahead: number | null } | null)?.lookahead ?? null);
+  }
+});
 
 $("gate-form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -510,6 +550,18 @@ function best(): number {
   return b;
 }
 
+/** Largest tile reached in any of the test games. */
+function bestTile(t: EvalSummary): number {
+  let tile = 0;
+  for (const [k, v] of Object.entries(t.reach)) if (v > 0 && Number(k) > tile) tile = Number(k);
+  return tile;
+}
+
+function tileText(t: EvalSummary): string {
+  const tile = bestTile(t);
+  return tile ? n(tile) : "under 1,024";
+}
+
 /** Top 10 models by test score. */
 function renderRanking(): void {
   const list = $("ranking");
@@ -524,13 +576,15 @@ function renderRanking(): void {
   const top = tested[0];
   $("t-avg").textContent = n(top.t.avg);
   $("t-note").textContent =
-    `${models.length > 1 ? `Best of ${models.length} is model ${top.i + 1}. ` : ""}Median ${n(top.t.median)}, reached 8192 in ${pct(top.t.reach["8192"] ?? 0)}. ` +
+    `${models.length > 1 ? `Best of ${models.length} is model ${top.i + 1}. ` : ""}Median ${n(top.t.median)}, reached 8192 in ${pct(top.t.reach["8192"] ?? 0)}, best tile ${tileText(top.t)}. ` +
     (champ ? (top.t.avg > champ ? `Beats the champion's ${n(champ)}.` : `The champion has ${n(champ)}.`) : "");
   list.innerHTML = models.length > 1
-    ? tested
+    ? `<thead><tr><th scope="col">Model</th><th scope="col">Average</th><th scope="col">Best tile</th></tr></thead><tbody>` +
+      tested
         .slice(0, 10)
-        .map((x) => `<li><span>Model ${x.i + 1}</span><span class="num">${n(x.t.avg)}</span></li>`)
-        .join("")
+        .map((x) => `<tr><td>Model ${x.i + 1}</td><td class="num">${n(x.t.avg)}</td><td class="num">${tileText(x.t)}</td></tr>`)
+        .join("") +
+      `</tbody>`
     : "";
 }
 

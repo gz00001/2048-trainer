@@ -11,7 +11,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { chunkCount, decodeChunk, encodeChunk, CHUNK_FLOATS } from "../core/codec.ts";
 import { NETS, NTupleNet, netSize, stageSize } from "../core/ntuple.ts";
-import { DEFAULT_CONFIG, TrainingRun, evalSeeds, type GenRecord, type RunConfig, type RunState } from "../core/run.ts";
+import { DEFAULT_CONFIG, LOOKAHEAD_STEPS, TrainingRun, evalSeeds, type GenRecord, type RunConfig, type RunState } from "../core/run.ts";
 import { Evaluator, summarize } from "../core/td.ts";
 import { PLANS, budget, fetchAccountUsage, freshUsage, utcDay, type Plan, type PlanLimits, type Usage } from "./governor.ts";
 
@@ -661,8 +661,30 @@ export class Trainer extends DurableObject<Env> {
       case "save":
         if (this.mode === "ready" && this.run?.phase === "train") this.beginSave(true);
         break;
+      case "lookahead": {
+        const ms = Number(body.ms);
+        if (!LOOKAHEAD_STEPS.includes(ms)) return new Response(`ms must be one of ${LOOKAHEAD_STEPS.join(", ")}`, { status: 400 });
+        if (!this.run) return new Response("trainer is not running yet", { status: 409 });
+        // Plateaus count from now, so the automatic raise waits a full patience
+        // before it steps up from the value set here.
+        const set = (s: RunState) => {
+          s.lookaheadMs = ms;
+          s.lookaheadFrom = this.run!.state.gen;
+        };
+        set(this.run.state);
+        if (this.saving) set(this.saving.state);
+        // Write it into the saved state too, so an eviction before the next save keeps it.
+        const slot = this.slots?.latest;
+        const saved = slot != null ? this.kvGet<RunState>(`run:${slot}`) : null;
+        if (saved) {
+          set(saved);
+          this.kvPut(`run:${slot}`, saved);
+        }
+        this.log(`play lookahead set to ${ms} ms a move from the admin page`);
+        break;
+      }
       case "check":
-        return Response.json({ ok: true, net: this.slots?.net ?? null, mode: this.mode, alpha: this.run?.state.alpha ?? null });
+        return Response.json({ ok: true, net: this.slots?.net ?? null, mode: this.mode, alpha: this.run?.state.alpha ?? null, lookahead: this.run?.lookaheadMs ?? null });
       case "upload/begin":
         return this.uploadBegin();
       case "upload/abort":
