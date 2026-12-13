@@ -131,8 +131,30 @@ if (password) void unlock(password).catch(() => {});
 
 /* ---------------------------------------------------------- weights in */
 
+/** Fetch one part of the champion, retrying a few times: a busy computer or network can drop one. */
+async function fetchPart(url: string, i: number, total: number): Promise<ArrayBuffer> {
+  let last = "";
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    try {
+      const r = await fetch(url);
+      if (r.ok) return await r.arrayBuffer();
+      last = `status ${r.status}`;
+      if (r.status === 404) break; // the champion changed while downloading; retrying won't help
+    } catch (err) {
+      last = (err as Error).message || "network error";
+    }
+    await new Promise((res) => setTimeout(res, 500 * 2 ** attempt));
+  }
+  throw new Error(`Part ${i + 1} of ${total} would not download (${last}). Try Load champion again.`);
+}
+
 async function download(count: number): Promise<void> {
-  const m = (await (await fetch(`/api/weights/manifest?v=admin-${Date.now()}`, { cache: "no-store" })).json()) as Manifest;
+  let m: Manifest;
+  try {
+    m = (await (await fetch(`/api/weights/manifest?v=admin-${Date.now()}`, { cache: "no-store" })).json()) as Manifest;
+  } catch {
+    throw new Error("Could not reach the trainer to find the champion. Check the connection and try again.");
+  }
   if (!m.ready) throw new Error("There is no champion yet.");
   const size = netSize(m.net);
   const base = new Float32Array(new SharedArrayBuffer(size * 4));
@@ -141,9 +163,7 @@ async function download(count: number): Promise<void> {
   let done = 0;
   const pull = async () => {
     for (let i = queue.shift(); i !== undefined; i = queue.shift()) {
-      const r = await fetch(`/api/weights/${m.gen}/${i}`);
-      if (!r.ok) throw new Error(`Part ${i} failed to download (${r.status}).`);
-      decodeChunk(await r.arrayBuffer(), base, i);
+      decodeChunk(await fetchPart(`/api/weights/${m.gen}/${i}`, i, m.chunks), base, i);
       done++;
       $("meter").style.transform = `scaleX(${done / m.chunks})`;
       say(`Downloading the champion, ${done} of ${m.chunks} parts`);
@@ -189,42 +209,62 @@ function spawnWorkers(threads: number, games: number): Promise<void> {
   return Promise.all(ready).then(() => {});
 }
 
+/** The device settings the threads and GPU were last set up with. */
+let applied = "";
+const wanted = () => [chosenDevice(), num("threads", 1, 64, 4), num("games", 1, MAX_GAMES, 4), num("gpu-games", 64, 65536, 512)].join("|");
+
+/**
+ * Set up the CPU threads and the GPU for the device chosen now. Called when the
+ * champion loads and again on Start if the choice changed since, so the toggle
+ * always means what it shows. Model weights carry over untouched.
+ */
+async function setupDevice(): Promise<string> {
+  const threads = num("threads", 1, 64, 4);
+  const games = Math.max(models.length, num("games", 1, MAX_GAMES, threads));
+  $<HTMLInputElement>("games").value = String(games);
+  device = chosenDevice();
+  gpu?.destroy();
+  gpu = null;
+  gpuBase = null;
+  let gpuNote = "";
+  if (device !== "cpu") {
+    try {
+      const n = Math.max(64, Math.min(65536, num("gpu-games", 64, 65536, 512)));
+      gpuGames = n;
+      gpu = await GpuTrainer.create(manifest!.net, n, gpuAlpha(Number($<HTMLInputElement>("alpha").value)));
+      gpu.write(models[0].w);
+      gpuBase = models[0].w.slice();
+      gpuNote = ` GPU (${gpu.adapterName}): ${n} games.`;
+    } catch (err) {
+      device = "cpu";
+      $<HTMLInputElement>("d-cpu").checked = true;
+      gpuNote = ` The GPU could not start (${(err as Error).message}), so this trains on the CPU.`;
+    }
+  }
+  // GPU only: the threads play no games, but stay to run the tests.
+  await spawnWorkers(threads, device === "gpu" ? 0 : games);
+  applied = wanted();
+  const count = models.length;
+  return (
+    (device === "gpu"
+      ? "Ready: GPU only, training model 1."
+      : `Ready: ${count === 1 ? "one model" : `${count} models`}, ${games} games at once on ${threads} threads${device === "both" ? " plus the GPU on model 1" : ""}.`) + gpuNote
+  );
+}
+
 $("load-btn").addEventListener("click", async () => {
   busy = true;
   setButtons();
   try {
     const count = num("models", 1, MAX_MODELS, 1);
-    const threads = num("threads", 1, 64, 4);
-    const games = Math.max(count, num("games", 1, MAX_GAMES, threads));
     $<HTMLInputElement>("models").value = String(count);
-    $<HTMLInputElement>("games").value = String(games);
     await download(count);
-    device = chosenDevice();
-    gpu?.destroy();
-    gpu = null;
-    gpuBase = null;
-    let gpuNote = "";
-    if (device !== "cpu") {
-      try {
-        const n = Math.max(64, Math.min(65536, num("gpu-games", 64, 65536, 512)));
-        gpuGames = n;
-        gpu = await GpuTrainer.create(manifest!.net, n, gpuAlpha(Number($<HTMLInputElement>("alpha").value)));
-        gpu.write(models[0].w);
-        gpuBase = models[0].w.slice();
-        gpuNote = ` GPU (${gpu.adapterName}): ${n} games.`;
-      } catch (err) {
-        device = "cpu";
-        gpuNote = ` GPU unavailable (${(err as Error).message}), so this runs on the CPU.`;
-      }
-    }
-    await spawnWorkers(threads, device === "gpu" ? 0 : games);
+    const note = await setupDevice();
     totals = { moves: 0, games: 0, since: 0, sinceMoves: 0 };
     recent = [];
     untested = 0;
     renderRanking();
-    say(
-      (device === "gpu" ? `Ready: GPU only, model 1.` : `Ready: ${count === 1 ? "one model" : `${count} models`}, ${games} games at once on ${threads} threads.`) + gpuNote,
-    );
+    say(note);
     $("bar-status").textContent = "Champion loaded";
   } catch (err) {
     say((err as Error).message);
@@ -356,10 +396,23 @@ async function stopTraining(): Promise<void> {
   render();
 }
 
-$("train-btn").addEventListener("click", () => {
+$("train-btn").addEventListener("click", async () => {
   if (busy) return;
-  if (training) void stopTraining().then(finish);
-  else startTraining();
+  if (training) return void stopTraining().then(finish);
+  if (wanted() !== applied) {
+    busy = true;
+    setButtons();
+    try {
+      say(await setupDevice());
+    } catch (err) {
+      say((err as Error).message);
+      busy = false;
+      setButtons();
+      return;
+    }
+    busy = false;
+  }
+  startTraining();
 });
 
 setInterval(() => training && render(), 500);
