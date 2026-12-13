@@ -112,6 +112,9 @@ async function unlock(pw: string): Promise<boolean> {
   $<HTMLInputElement>("games").value = String(cores);
   $<HTMLInputElement>("models").value = "1";
   setButtons();
+  say(
+    `This browser reports ${cores} cores. Some browsers report fewer than the computer has (Safari shows at most 8); if yours has more, raise Threads to match and keep this tab in front.`,
+  );
   if (!crossOriginIsolated) {
     say("This browser blocked shared memory for this page, so training can't use several cores. Try Chrome, Edge or Firefox.");
     $<HTMLButtonElement>("load-btn").disabled = true;
@@ -222,7 +225,8 @@ const wanted = () => [chosenDevice(), num("threads", 1, 64, 4), num("games", 1, 
  */
 async function setupDevice(): Promise<string> {
   const threads = num("threads", 1, 64, 4);
-  const games = Math.max(models.length, num("games", 1, MAX_GAMES, threads));
+  // A thread with no game sits idle, so every thread gets at least one.
+  const games = Math.min(MAX_GAMES, Math.max(models.length, threads, num("games", 1, MAX_GAMES, threads)));
   $<HTMLInputElement>("games").value = String(games);
   device = chosenDevice();
   gpu?.destroy();
