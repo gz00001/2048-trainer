@@ -985,7 +985,7 @@ namespace TrainerViewer
                 double t = J.Num(J.Get(ev[i], "t"));
                 string msg = J.Str(J.Get(ev[i], "msg"));
                 if (!double.IsNaN(t)) T(g, F.Clock(F.FromMs(t)), fSmall, Pal.Muted, r.X + S(16), y);
-                bool champ = msg.Contains("new champion");
+                bool champ = msg.Contains("(new champion)");
                 TE(g, msg, fSmall, champ ? Pal.Accent : Pal.Ink2, new RectangleF(r.X + S(16) + tw, y, r.Width - S(32) - tw, lh));
                 y += lh;
             }

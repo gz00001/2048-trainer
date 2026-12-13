@@ -22,6 +22,7 @@ interface Status {
     phase: "train" | "eval" | "save";
     progress: number;
     alpha: number;
+    lookahead?: { ms: number; stalled: number; patience: number };
     genMoves: number;
     totals: { games: number; moves: number };
     recent: [number, number][];
@@ -54,6 +55,11 @@ function hours(ms: number): string {
 }
 
 /* ------------------------------------------------------------ status */
+
+/** Lookahead time per move the trainer has set for play. */
+function autoThinkMs(): number {
+  return status?.run?.lookahead?.ms ?? 25;
+}
 
 let status: Status | null = null;
 let history: GenRecord[] = [];
@@ -135,6 +141,16 @@ function renderStatus(): void {
     $("champ-avg").textContent = "Not yet";
     $("champ-avg").dataset.state = "empty";
     $("champ-note").textContent = "The first champion is set when generation 1 finishes its test games.";
+  }
+
+  const la = run?.lookahead;
+  if (la) {
+    $("t-auto").textContent = `Auto, ${la.ms} ms`;
+    $("think-help").textContent =
+      `Longer thinking searches more spawns ahead and plays stronger. Auto follows the trainer: ` +
+      (la.ms >= 800
+        ? `${la.ms} ms, its top step.`
+        : `it steps up after ${la.patience} generations without a new champion (${la.stalled} so far).`);
   }
 
   renderBudget(s);
@@ -414,7 +430,8 @@ class Player {
 
   private thinkMs(): number {
     const el = document.querySelector<HTMLInputElement>('input[name="think"]:checked');
-    return Number(el?.value ?? 25);
+    if (!el || el.value === "auto") return autoThinkMs();
+    return Number(el.value);
   }
 
   private schedule(delay: number): void {

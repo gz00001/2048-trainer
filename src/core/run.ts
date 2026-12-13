@@ -4,6 +4,9 @@
  * current champion on those same seeds, so the published bot never gets worse.
  * When several generations in a row fail to beat the champion, the learning
  * rate is halved (down to a floor) so training can settle into finer detail.
+ * After a longer plateau (lookaheadPatience generations with no new champion)
+ * the bot also gets more lookahead time per move when it plays, stepping up
+ * LOOKAHEAD_STEPS. Test games stay at no lookahead so generations compare fairly.
  *
  * Pure logic, no I/O: the Durable Object drives it with step(budget) and saves
  * weights when a generation completes.
@@ -20,6 +23,8 @@ export interface RunConfig {
   alphaMin: number;
   /** Generations without a new champion before the learning rate is halved. */
   patience: number;
+  /** Generations without a new champion before the play lookahead time steps up. */
+  lookaheadPatience: number;
   restarts: number;
   /** Minimum training moves per generation. Grows with game length (see genMoves). */
   genMovesMin: number;
@@ -33,6 +38,7 @@ export const DEFAULT_CONFIG: RunConfig = {
   alpha: 0.1,
   alphaMin: 0.0125,
   patience: 4,
+  lookaheadPatience: 10,
   restarts: 0,
   genMovesMin: 500_000,
   evalGames: 128,
@@ -57,6 +63,29 @@ export interface GenRecord {
   train: TrainStats;
   eval: EvalSummary;
   champion: boolean;
+  /** Lookahead time per move when playing, after this generation. */
+  lookaheadMs?: number;
+  /** True if this generation's plateau raised the lookahead time. */
+  lookaheadRaised?: boolean;
+}
+
+/** Lookahead time per move (ms) the bot plays with, raised one step per plateau. */
+export const LOOKAHEAD_STEPS = [25, 50, 100, 200, 400, 800];
+
+/**
+ * Call after generation s.gen fails to beat the champion. If the plateau has
+ * lasted lookaheadPatience generations, step the play lookahead up and start
+ * counting the next plateau from here. Returns true if it was raised.
+ */
+export function raiseLookahead(s: RunState): boolean {
+  const patience = s.config.lookaheadPatience ?? DEFAULT_CONFIG.lookaheadPatience;
+  const from = Math.max(s.champion?.gen ?? 0, s.lookaheadFrom ?? 0);
+  const now = s.lookaheadMs ?? LOOKAHEAD_STEPS[0];
+  const next = LOOKAHEAD_STEPS.find((ms) => ms > now);
+  if (s.gen - from < patience || next === undefined) return false;
+  s.lookaheadMs = next;
+  s.lookaheadFrom = s.gen;
+  return true;
 }
 
 /** Everything besides the weights needed to resume a run. */
@@ -67,6 +96,10 @@ export interface RunState {
   alpha: number;
   sinceChampion: number;
   champion: { gen: number; avg: number } | null;
+  /** Lookahead time per move for play. Missing in older saves: LOOKAHEAD_STEPS[0]. */
+  lookaheadMs?: number;
+  /** Last generation that raised the lookahead; plateaus count from here or the champion. */
+  lookaheadFrom?: number;
   lastEvalMoves: number;
   totals: { games: number; moves: number; updates: number };
   learnerSeed: number;
@@ -135,6 +168,18 @@ export class TrainingRun {
     t.tiles[g.maxTile] = (t.tiles[g.maxTile] ?? 0) + 1;
     this.recent.push(g);
     if (this.recent.length > 200) this.recent.splice(0, this.recent.length - 200);
+  }
+
+  /** Lookahead time per move the bot currently plays with. */
+  get lookaheadMs(): number {
+    return this.state.lookaheadMs ?? LOOKAHEAD_STEPS[0];
+  }
+
+  /** Finished generations since the last new champion or lookahead raise. */
+  get stalled(): number {
+    const s = this.state;
+    const from = Math.max(s.champion?.gen ?? 0, s.lookaheadFrom ?? 0);
+    return Math.max(0, (this.finished ? s.gen : s.gen - 1) - from);
   }
 
   get phase(): "train" | "eval" | "save" {
@@ -213,7 +258,9 @@ export class TrainingRun {
         s.sinceChampion = 0;
         this.learner.opts = { ...this.learner.opts, alpha: s.alpha };
       }
+      if (raiseLookahead(s)) rec.lookaheadRaised = true;
     }
+    rec.lookaheadMs = this.lookaheadMs;
     this.finished = rec;
   }
 

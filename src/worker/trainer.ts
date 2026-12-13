@@ -271,6 +271,10 @@ export class Trainer extends DurableObject<Env> {
             `gen ${rec.gen}: eval avg ${Math.round(rec.eval.avg)}, median ${Math.round(rec.eval.median)}` +
               (rec.champion ? " (new champion)" : ""),
           );
+          if (rec.lookaheadRaised) {
+            const p = run.state.config.lookaheadPatience ?? DEFAULT_CONFIG.lookaheadPatience;
+            this.log(`no new champion in ${p} generations; play lookahead raised to ${rec.lookaheadMs} ms a move`);
+          }
           this.beginSave(false);
         } else if (run.phase === "train" && Date.now() - this.lastSaveAt > INTERIM_SAVE_MS) {
           this.beginSave(true);
@@ -460,6 +464,11 @@ export class Trainer extends DurableObject<Env> {
             progress: run.progress(),
             alpha: run.state.alpha,
             sinceChampion: run.state.sinceChampion,
+            lookahead: {
+              ms: run.lookaheadMs,
+              stalled: run.stalled,
+              patience: run.state.config.lookaheadPatience ?? DEFAULT_CONFIG.lookaheadPatience,
+            },
             genMoves: run.genMoves(),
             totals: { games: run.learner.totalGames, moves: run.learner.totalMoves },
             train: run.state.train,
