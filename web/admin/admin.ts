@@ -107,7 +107,8 @@ async function unlock(pw: string): Promise<boolean> {
   $("panel").hidden = false;
   const info = (await r.json()) as { alpha: number | null };
   const cores = navigator.hardwareConcurrency || 4;
-  $<HTMLInputElement>("alpha").value = String(info.alpha ?? 0.025);
+  // Empty while the trainer is busy (testing an upload); the champion's own rate fills it on load.
+  $<HTMLInputElement>("alpha").value = info.alpha ? String(info.alpha) : "";
   $<HTMLInputElement>("threads").value = String(cores);
   $<HTMLInputElement>("games").value = String(cores);
   $<HTMLInputElement>("models").value = "1";
@@ -183,6 +184,8 @@ async function download(count: number): Promise<void> {
     models.push({ buf, w, recent: [], test: null });
   }
   manifest = m;
+  const rate = $<HTMLInputElement>("alpha");
+  if (!rate.value) rate.value = String((m.record as { alpha?: number } | undefined)?.alpha ?? 0.05);
   const champ = m.record?.eval.avg;
   const mb = (size * 4 * count) / 1e6;
   $("panel-note").textContent = `${count === 1 ? "One model" : `${count} models`}, each starting from generation ${m.gen}. ${mb >= 1000 ? `${(mb / 1000).toFixed(1)} GB` : `${Math.round(mb)} MB`} in memory.`;
