@@ -19,7 +19,7 @@
   <main class="container admin">
     <section class="admin-gate" id="gate" aria-labelledby="gate-title">
       <h1 id="gate-title">Train on this computer</h1>
-      <p class="help">Trains on every core of this computer. When you stop, it sends the model to the trainer, which keeps it only if it beats the champion.</p>
+      <p class="help">Trains copies of the champion on every core of this computer. When you stop, each copy plays the trainer's 128 test games and the best is sent, but only if it beats the champion.</p>
       <form class="bench-form" id="gate-form">
         <label class="field">Password
           <input type="password" id="pw" autocomplete="current-password" required>
@@ -32,12 +32,24 @@
     <section class="admin-panel" id="panel" hidden aria-labelledby="panel-title">
       <div class="admin-head">
         <h1 id="panel-title">Train on this computer</h1>
-        <p class="help" id="panel-note">Starts from the current champion.</p>
+        <p class="help" id="panel-note">Settings apply when you load the champion. The GPU trains model 1. More GPU games run faster but learn with a smaller rate, since they all update the same weights at once.</p>
       </div>
 
       <form class="bench-form" id="train-form">
+        <fieldset class="seg" id="device">
+          <legend>Train on</legend>
+          <input type="radio" name="device" id="d-cpu" value="cpu" checked><label for="d-cpu">CPU</label>
+          <input type="radio" name="device" id="d-gpu" value="gpu"><label for="d-gpu">GPU</label>
+          <input type="radio" name="device" id="d-both" value="both"><label for="d-both">Both</label>
+        </fieldset>
+        <label class="field">GPU games
+          <input type="number" id="gpu-games" min="64" max="65536" step="64" value="512">
+        </label>
         <label class="field">Threads
           <input type="number" id="threads" min="1" max="64" step="1">
+        </label>
+        <label class="field">Models
+          <input type="number" id="models" min="1" max="50" step="1">
         </label>
         <label class="field">Games at once
           <input type="number" id="games" min="1" max="500" step="1">
@@ -45,7 +57,7 @@
         <label class="field">Learning rate
           <input type="number" id="alpha" min="0.001" max="0.5" step="0.001">
         </label>
-        <button type="button" class="btn" id="load-btn">Download champion</button>
+        <button type="button" class="btn" id="load-btn">Load champion</button>
         <button type="button" class="btn" id="train-btn" disabled>Start training</button>
         <button type="button" class="btn btn--quiet" id="test-btn" disabled>Test it</button>
         <button type="button" class="btn btn--quiet" id="send-btn" disabled>Send to trainer</button>
@@ -66,6 +78,7 @@
         <p class="stat-label">Test games (the same 128 the trainer uses)</p>
         <p class="stat-fig num" id="t-avg">Not run</p>
         <p class="stat-note" id="t-note">Champion: loading.</p>
+        <ol class="ranking" id="ranking" aria-label="Top 10 models by test score"></ol>
       </div>
     </section>
   </main>

@@ -1,15 +1,17 @@
 /**
- * Admin page: trains the champion on every core of this computer, tests it on
- * the trainer's own 128 fixed games, and uploads the weights. The trainer then
- * tests them itself and makes them champion only if they win.
+ * Admin page: trains copies of the champion on every core of this computer.
+ * With several models, each trains on its own share of the games. On stop,
+ * every model plays the trainer's own 128 fixed test games (the exact test the
+ * trainer runs), the best is picked, and it is sent only if it beats the
+ * champion. The trainer then tests it again and keeps it only if it wins.
  */
 import { CHUNK_FLOATS, decodeChunk, encodeChunk } from "../../src/core/codec.ts";
 import { netSize, type NetSpec } from "../../src/core/ntuple.ts";
 import { DEFAULT_CONFIG } from "../../src/core/run.ts";
 import { mixSeed } from "../../src/core/rng.ts";
-import { summarize, type GameResult } from "../../src/core/td.ts";
-
-export {};
+import { summarize, type EvalSummary, type GameResult } from "../../src/core/td.ts";
+import type { Played } from "./train-worker.ts";
+import { GpuTrainer, SCALE } from "./gpu.ts";
 
 interface Manifest {
   ready: boolean;
@@ -21,24 +23,67 @@ interface Manifest {
   record: { eval: { avg: number; games: number } } | null;
 }
 
+interface Model {
+  buf: SharedArrayBuffer;
+  w: Float32Array;
+  recent: GameResult[];
+  test: EvalSummary | null;
+}
+
+const MAX_MODELS = 50;
+const MAX_GAMES = 500;
+
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const fmt = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
 const n = (v: number) => fmt.format(Math.round(v));
 const pct = (v: number) => `${Math.round(v * 100)}%`;
+const num = (id: string, lo: number, hi: number, dflt: number) => Math.max(lo, Math.min(hi, Math.floor(Number($<HTMLInputElement>(id).value)) || dflt));
 
 let password = sessionStorage.getItem("admin-pw") ?? "";
 let manifest: Manifest | null = null;
-let shared: SharedArrayBuffer | null = null;
-let weights: Float32Array | null = null;
+let models: Model[] = [];
 const flag = new Int32Array(new SharedArrayBuffer(4));
 let workers: Worker[] = [];
 let training = false;
 let busy = false;
 let totals = { moves: 0, games: 0, since: 0, sinceMoves: 0 };
 let recent: GameResult[] = [];
+/** Training since the last test; tests are stale once this is non-zero. */
+let untested = 0;
+type Device = "cpu" | "gpu" | "both";
+/** Where training runs, fixed when the champion is loaded. */
+let device: Device = "cpu";
+let gpu: GpuTrainer | null = null;
+/** Model 1's weights as last sent to the GPU; the GPU's learning is gpu - base. */
+let gpuBase: Float32Array | null = null;
+let gpuTimer = 0;
+let mergeTimer = 0;
+let merging: Promise<void> | null = null;
+
+/**
+ * Thousands of GPU games update the same common weights at once, each from the
+ * same stale value, so their steps pile up. Measured on an Intel GPU: 512 games
+ * at the page's rate learn as well as the CPU; 4096 games needed a 100x smaller
+ * rate to stay stable. So the GPU's rate shrinks as its game count grows.
+ */
+const GPU_GAMES_AT_FULL_RATE = 512;
+let gpuGames = 512;
+const gpuAlpha = (alpha: number) => alpha * Math.min(1, GPU_GAMES_AT_FULL_RATE / gpuGames);
+
+const chosenDevice = (): Device => (document.querySelector<HTMLInputElement>('input[name="device"]:checked')?.value as Device) ?? "cpu";
 
 function say(text: string): void {
   $("msg").textContent = text;
+}
+
+function setButtons(): void {
+  const ready = models.length > 0 && !busy;
+  $<HTMLButtonElement>("load-btn").disabled = training || busy;
+  $<HTMLButtonElement>("train-btn").disabled = !ready;
+  $<HTMLButtonElement>("test-btn").disabled = !ready || training;
+  $<HTMLButtonElement>("send-btn").disabled = !ready || training || totals.moves === 0;
+  for (const id of ["threads", "games", "models", "gpu-games"]) $<HTMLInputElement>(id).disabled = training || busy;
+  document.querySelectorAll<HTMLInputElement>('input[name="device"]').forEach((r) => (r.disabled = training || busy || (r.value !== "cpu" && !navigator.gpu)));
 }
 
 async function admin(action: string, body?: BodyInit, json = true): Promise<Response> {
@@ -59,9 +104,12 @@ async function unlock(pw: string): Promise<boolean> {
   $("gate").hidden = true;
   $("panel").hidden = false;
   const info = (await r.json()) as { alpha: number | null };
+  const cores = navigator.hardwareConcurrency || 4;
   $<HTMLInputElement>("alpha").value = String(info.alpha ?? 0.025);
-  $<HTMLInputElement>("threads").value = String(navigator.hardwareConcurrency || 4);
-  $<HTMLInputElement>("games").value = String(navigator.hardwareConcurrency || 4);
+  $<HTMLInputElement>("threads").value = String(cores);
+  $<HTMLInputElement>("games").value = String(cores);
+  $<HTMLInputElement>("models").value = "1";
+  setButtons();
   if (!crossOriginIsolated) {
     say("This browser blocked shared memory for this page, so training can't use several cores. Try Chrome, Edge or Firefox.");
     $<HTMLButtonElement>("load-btn").disabled = true;
@@ -83,40 +131,49 @@ if (password) void unlock(password).catch(() => {});
 
 /* ---------------------------------------------------------- weights in */
 
-async function download(): Promise<void> {
+async function download(count: number): Promise<void> {
   const m = (await (await fetch(`/api/weights/manifest?v=admin-${Date.now()}`, { cache: "no-store" })).json()) as Manifest;
   if (!m.ready) throw new Error("There is no champion yet.");
   const size = netSize(m.net);
-  shared = new SharedArrayBuffer(size * 4);
-  weights = new Float32Array(shared);
-  if (m.fill) weights.fill(m.fill);
+  const base = new Float32Array(new SharedArrayBuffer(size * 4));
+  if (m.fill) base.fill(m.fill);
   const queue = Array.from({ length: m.chunks }, (_, i) => i);
   let done = 0;
   const pull = async () => {
     for (let i = queue.shift(); i !== undefined; i = queue.shift()) {
       const r = await fetch(`/api/weights/${m.gen}/${i}`);
       if (!r.ok) throw new Error(`Part ${i} failed to download (${r.status}).`);
-      decodeChunk(await r.arrayBuffer(), weights!, i);
+      decodeChunk(await r.arrayBuffer(), base, i);
       done++;
       $("meter").style.transform = `scaleX(${done / m.chunks})`;
       say(`Downloading the champion, ${done} of ${m.chunks} parts`);
     }
   };
   await Promise.all([pull(), pull(), pull(), pull(), pull(), pull()]);
+  models = [{ buf: base.buffer as SharedArrayBuffer, w: base, recent: [], test: null }];
+  for (let k = 1; k < count; k++) {
+    const buf = new SharedArrayBuffer(size * 4);
+    const w = new Float32Array(buf);
+    w.set(base);
+    models.push({ buf, w, recent: [], test: null });
+  }
   manifest = m;
   const champ = m.record?.eval.avg;
-  $("panel-note").textContent = `Starting from generation ${m.gen}, ${(size * 4 / 1e6).toFixed(1)} MB.`;
+  const mb = (size * 4 * count) / 1e6;
+  $("panel-note").textContent = `${count === 1 ? "One model" : `${count} models`}, each starting from generation ${m.gen}. ${mb >= 1000 ? `${(mb / 1000).toFixed(1)} GB` : `${Math.round(mb)} MB`} in memory.`;
   $("t-note").textContent = champ ? `Champion, generation ${m.gen}: ${n(champ)} on the same games.` : "";
 }
 
-function spawnWorkers(count: number): Promise<void> {
+function spawnWorkers(threads: number, games: number): Promise<void> {
   for (const w of workers) w.terminate();
   workers = [];
   const alpha = Number($<HTMLInputElement>("alpha").value);
+  // Spread the games evenly over the models, then deal them out to the threads.
+  const list: number[] = [];
+  for (let g = 0; g < games; g++) list.push(g % models.length); // games may be 0: test-only threads
   const ready: Promise<void>[] = [];
-  const total = Math.max(count, Math.min(500, Number($<HTMLInputElement>("games").value) || count));
-  for (let k = 0; k < count; k++) {
-    const share = Math.floor(total / count) + (k < total % count ? 1 : 0);
+  for (let t = 0; t < threads; t++) {
+    const assign = list.filter((_, i) => i % threads === t);
     const w = new Worker("/admin/train-worker.js", { type: "module" });
     workers.push(w);
     ready.push(
@@ -127,26 +184,53 @@ function spawnWorkers(count: number): Promise<void> {
         };
       }),
     );
-    w.postMessage({ type: "init", weights: shared, flag: flag.buffer, spec: manifest!.net, alpha, seed: (Math.random() * 2 ** 31) >>> 0, games: share });
+    w.postMessage({ type: "init", models: models.map((m) => m.buf), flag: flag.buffer, spec: manifest!.net, alpha, seed: (Math.random() * 2 ** 31) >>> 0, assign });
   }
   return Promise.all(ready).then(() => {});
 }
 
 $("load-btn").addEventListener("click", async () => {
-  const btn = $<HTMLButtonElement>("load-btn");
-  btn.disabled = true;
+  busy = true;
+  setButtons();
   try {
-    await download();
-    const threads = Math.max(1, Math.min(64, Number($<HTMLInputElement>("threads").value) || 4));
-    await spawnWorkers(threads);
-    say(`Ready: ${$<HTMLInputElement>("games").value} games at once on ${threads} threads.`);
-    $<HTMLButtonElement>("train-btn").disabled = false;
-    $<HTMLButtonElement>("test-btn").disabled = false;
+    const count = num("models", 1, MAX_MODELS, 1);
+    const threads = num("threads", 1, 64, 4);
+    const games = Math.max(count, num("games", 1, MAX_GAMES, threads));
+    $<HTMLInputElement>("models").value = String(count);
+    $<HTMLInputElement>("games").value = String(games);
+    await download(count);
+    device = chosenDevice();
+    gpu?.destroy();
+    gpu = null;
+    gpuBase = null;
+    let gpuNote = "";
+    if (device !== "cpu") {
+      try {
+        const n = Math.max(64, Math.min(65536, num("gpu-games", 64, 65536, 512)));
+        gpuGames = n;
+        gpu = await GpuTrainer.create(manifest!.net, n, gpuAlpha(Number($<HTMLInputElement>("alpha").value)));
+        gpu.write(models[0].w);
+        gpuBase = models[0].w.slice();
+        gpuNote = ` GPU (${gpu.adapterName}): ${n} games.`;
+      } catch (err) {
+        device = "cpu";
+        gpuNote = ` GPU unavailable (${(err as Error).message}), so this runs on the CPU.`;
+      }
+    }
+    await spawnWorkers(threads, device === "gpu" ? 0 : games);
+    totals = { moves: 0, games: 0, since: 0, sinceMoves: 0 };
+    recent = [];
+    untested = 0;
+    renderRanking();
+    say(
+      (device === "gpu" ? `Ready: GPU only, model 1.` : `Ready: ${count === 1 ? "one model" : `${count} models`}, ${games} games at once on ${threads} threads.`) + gpuNote,
+    );
     $("bar-status").textContent = "Champion loaded";
   } catch (err) {
     say((err as Error).message);
-    btn.disabled = false;
   }
+  busy = false;
+  setButtons();
 });
 
 /* -------------------------------------------------------------- train */
@@ -170,32 +254,83 @@ function startTraining(): void {
   totals.sinceMoves = 0;
   Atomics.store(flag, 0, 1);
   const alpha = Number($<HTMLInputElement>("alpha").value);
-  for (const w of workers) {
+  if (gpu) {
+    gpu.setAlpha(gpuAlpha(alpha));
+    gpu.start();
+    gpuTimer = window.setInterval(collectGpu, 500);
+    // With both, fold the GPU's learning into model 1 every few seconds so the two train one model.
+    if (device === "both") mergeTimer = window.setInterval(() => void merge(true), 5000);
+  }
+  if (device !== "gpu") for (const w of workers) {
     w.onmessage = (e) => {
       const m = e.data;
       if (m.type === "progress") {
         totals.moves += m.moves;
         totals.sinceMoves += m.moves;
         totals.games += m.games;
-        recent.push(...(m.done as GameResult[]));
+        untested += m.moves;
+        for (const g of m.done as Played[]) {
+          recent.push(g);
+          const r = models[g.model]?.recent;
+          if (r) {
+            r.push(g);
+            if (r.length > 200) r.splice(0, r.length - 200);
+          }
+        }
         if (recent.length > 500) recent = recent.slice(-500);
       } else if (m.type === "error") say(m.message);
     };
     w.postMessage({ type: "train", alpha });
   }
   $("train-btn").textContent = "Stop training";
-  $<HTMLButtonElement>("test-btn").disabled = true;
-  $<HTMLButtonElement>("send-btn").disabled = true;
-  $("bar-status").textContent = `Training on ${workers.length} threads`;
+  setButtons();
+  $("bar-status").textContent = device === "gpu" ? "Training on the GPU" : device === "both" ? `Training on the GPU and ${workers.length} threads` : `Training on ${workers.length} threads`;
   say("Training. Leave this tab open; it slows down in the background.");
 }
 
+function collectGpu(): void {
+  if (!gpu) return;
+  const st = gpu.take();
+  totals.moves += st.moves;
+  totals.sinceMoves += st.moves;
+  totals.games += st.games.length;
+  untested += st.moves;
+  for (const g of st.games) {
+    const r = { score: g.score, maxTile: g.maxTile, moves: 0 };
+    recent.push(r);
+    models[0].recent.push(r);
+  }
+  if (recent.length > 500) recent = recent.slice(-500);
+  if (models[0].recent.length > 200) models[0].recent.splice(0, models[0].recent.length - 200);
+}
+
+/** Pause the GPU, add what it learned to model 1, and hand it the merged weights. */
+function merge(resume: boolean): Promise<void> {
+  if (merging) return merging;
+  merging = (async () => {
+    if (!gpu || !gpuBase) return;
+    await gpu.pause();
+    collectGpu();
+    const g = await gpu.read();
+    const w = models[0].w;
+    const base = gpuBase;
+    for (let i = 0; i < w.length; i++) {
+      w[i] += g[i] / SCALE - base[i];
+      base[i] = w[i];
+    }
+    gpu.write(base);
+    if (resume && training) gpu.start();
+  })().finally(() => {
+    merging = null;
+  });
+  return merging;
+}
+
 /** Stop every thread and wait until each one has left its loop. */
-function stopTraining(): Promise<void> {
-  Atomics.store(flag, 0, 0);
-  training = false;
-  return Promise.all(
-    workers.map(
+async function stopTraining(): Promise<void> {
+  // Listen for the threads' "stopped" before anything else is awaited, or it is missed.
+  const cpuDone = Promise.all(
+    (device === "gpu" ? [] : workers).map(
       (w) =>
         new Promise<void>((res) => {
           const prev = w.onmessage;
@@ -205,19 +340,25 @@ function stopTraining(): Promise<void> {
           };
         }),
     ),
-  ).then(() => {
-    $("train-btn").textContent = "Start training";
-    $<HTMLButtonElement>("test-btn").disabled = false;
-    $<HTMLButtonElement>("send-btn").disabled = totals.moves === 0;
-    $("bar-status").textContent = "Training stopped";
-    say(`Stopped after ${n(totals.moves)} moves here.`);
-    render();
-  });
+  );
+  Atomics.store(flag, 0, 0);
+  training = false;
+  clearInterval(gpuTimer);
+  clearInterval(mergeTimer);
+  if (gpu) {
+    if (merging) await merging;
+    await merge(false);
+  }
+  await cpuDone;
+  $("train-btn").textContent = "Start training";
+  $("bar-status").textContent = "Training stopped";
+  setButtons();
+  render();
 }
 
 $("train-btn").addEventListener("click", () => {
   if (busy) return;
-  if (training) void stopTraining().then(() => (totals.moves > 0 ? send() : undefined));
+  if (training) void stopTraining().then(finish);
   else startTraining();
 });
 
@@ -225,46 +366,117 @@ setInterval(() => training && render(), 500);
 
 /* --------------------------------------------------------------- test */
 
+/** Play the trainer's 128 fixed test games with every model, spread over all threads. */
+async function testAll(): Promise<void> {
+  const seeds = Array.from({ length: DEFAULT_CONFIG.evalGames }, (_, i) => mixSeed(DEFAULT_CONFIG.seed, 7, i));
+  const parts = 8;
+  const tasks: { model: number; seeds: number[] }[] = [];
+  models.forEach((_, model) => {
+    for (let p = 0; p < parts; p++) tasks.push({ model, seeds: seeds.filter((_, i) => i % parts === p) });
+  });
+  const results: GameResult[][] = models.map(() => []);
+  let done = 0;
+  await Promise.all(
+    workers.map(async (w) => {
+      for (;;) {
+        const k = tasks.length ? tasks.length - 1 : -1;
+        if (k < 0) return;
+        const task = tasks.pop()!;
+        const out = await new Promise<GameResult[]>((res) => {
+          w.onmessage = (e) => e.data.type === "eval" && res(e.data.results as GameResult[]);
+          w.postMessage({ type: "eval", model: task.model, seeds: task.seeds, task: k });
+        });
+        results[task.model].push(...out);
+        done++;
+        $("meter").style.transform = `scaleX(${done / (models.length * parts)})`;
+        say(`Testing ${models.length === 1 ? "the model" : `${models.length} models`} on the 128 test games, ${pct(done / (models.length * parts))}`);
+      }
+    }),
+  );
+  models.forEach((m, i) => (m.test = summarize(results[i])));
+  untested = 0;
+  renderRanking();
+}
+
+function best(): number {
+  let b = 0;
+  models.forEach((m, i) => {
+    if ((m.test?.avg ?? -1) > (models[b].test?.avg ?? -1)) b = i;
+  });
+  return b;
+}
+
+/** Top 10 models by test score. */
+function renderRanking(): void {
+  const list = $("ranking");
+  const tested = models.map((m, i) => ({ i, t: m.test })).filter((x) => x.t) as { i: number; t: EvalSummary }[];
+  if (!tested.length) {
+    list.innerHTML = "";
+    $("t-avg").textContent = "Not run";
+    return;
+  }
+  tested.sort((a, b) => b.t.avg - a.t.avg);
+  const champ = manifest?.record?.eval.avg ?? 0;
+  const top = tested[0];
+  $("t-avg").textContent = n(top.t.avg);
+  $("t-note").textContent =
+    `${models.length > 1 ? `Best of ${models.length} is model ${top.i + 1}. ` : ""}Median ${n(top.t.median)}, reached 8192 in ${pct(top.t.reach["8192"] ?? 0)}. ` +
+    (champ ? (top.t.avg > champ ? `Beats the champion's ${n(champ)}.` : `The champion has ${n(champ)}.`) : "");
+  list.innerHTML = models.length > 1
+    ? tested
+        .slice(0, 10)
+        .map((x) => `<li><span>Model ${x.i + 1}</span><span class="num">${n(x.t.avg)}</span></li>`)
+        .join("")
+    : "";
+}
+
 $("test-btn").addEventListener("click", async () => {
   if (busy || training) return;
   busy = true;
-  const btn = $<HTMLButtonElement>("test-btn");
-  btn.disabled = true;
-  $<HTMLButtonElement>("train-btn").disabled = true;
-  say("Playing the 128 test games with no lookahead");
-  const seeds = Array.from({ length: DEFAULT_CONFIG.evalGames }, (_, i) => mixSeed(DEFAULT_CONFIG.seed, 7, i));
-  const parts = workers.map((_, k) => seeds.filter((_, i) => i % workers.length === k));
-  const results = await Promise.all(
-    workers.map(
-      (w, k) =>
-        new Promise<GameResult[]>((res) => {
-          w.onmessage = (e) => e.data.type === "eval" && res(e.data.results as GameResult[]);
-          w.postMessage({ type: "eval", seeds: parts[k] });
-        }),
-    ),
-  );
-  const ev = summarize(results.flat());
-  const champ = manifest?.record?.eval.avg ?? 0;
-  $("t-avg").textContent = n(ev.avg);
-  $("t-note").textContent =
-    `Median ${n(ev.median)}, reached 8192 in ${pct(ev.reach["8192"] ?? 0)}. ` +
-    (champ ? (ev.avg > champ ? `Beats the champion's ${n(champ)}.` : `The champion has ${n(champ)}; keep training.`) : "");
+  setButtons();
+  await testAll();
   say("Test done.");
-  btn.disabled = false;
-  $<HTMLButtonElement>("train-btn").disabled = false;
   busy = false;
+  setButtons();
 });
+
+/** After training stops: test every model, then send the best if it beats the champion. */
+async function finish(): Promise<void> {
+  if (totals.moves === 0) return;
+  busy = true;
+  setButtons();
+  await testAll();
+  busy = false;
+  setButtons();
+  const b = best();
+  const champ = manifest?.record?.eval.avg ?? 0;
+  const score = models[b].test!.avg;
+  if (score > champ) await send(b);
+  else
+    say(
+      `${models.length > 1 ? `The best model scored ${n(score)}` : `It scored ${n(score)}`}, not more than the champion's ${n(champ)}, so nothing was sent. Keep training and stop again to retry.`,
+    );
+}
 
 /* --------------------------------------------------------------- send */
 
-$("send-btn").addEventListener("click", () => void send());
+$("send-btn").addEventListener("click", async () => {
+  if (busy || training) return;
+  if (untested > 0 || models.some((m) => !m.test)) {
+    busy = true;
+    setButtons();
+    await testAll();
+    busy = false;
+  }
+  await send(best());
+});
 
-/** Upload the weights. The trainer keeps them only if they beat its champion. */
-async function send(): Promise<void> {
-  if (busy || training || !weights || !manifest) return;
+/** Upload one model. The trainer keeps it only if it beats its champion. */
+async function send(index: number): Promise<void> {
+  if (busy || training || !manifest || !models[index]) return;
   busy = true;
-  const btn = $<HTMLButtonElement>("send-btn");
-  btn.disabled = true;
+  setButtons();
+  const w = models[index].w;
   try {
     const begin = await admin("upload/begin");
     if (!begin.ok) throw new Error(`The trainer said: ${await begin.text()}`);
@@ -274,18 +486,20 @@ async function send(): Promise<void> {
     let done = 0;
     const push = async () => {
       for (let i = queue.shift(); i !== undefined; i = queue.shift()) {
-        const bytes = encodeChunk(weights!, i, manifest!.fill);
+        const bytes = encodeChunk(w, i, manifest!.fill);
         const r = await admin(`upload/chunk/${i}`, bytes.slice().buffer as ArrayBuffer, false);
         if (!r.ok) throw new Error(`Part ${i}: ${await r.text()}`);
         done++;
         $("meter").style.transform = `scaleX(${done / info.chunks})`;
-        say(`Sending, ${done} of ${info.chunks} parts`);
+        say(`Sending ${models.length > 1 ? `model ${index + 1}` : "the model"}, ${done} of ${info.chunks} parts`);
       }
     };
     await Promise.all([push(), push(), push()]);
-    const commit = await admin("upload/commit", JSON.stringify({ moves: totals.moves, games: totals.games }));
+    // Credit the trainer with the moves of the model that was sent.
+    const share = 1 / models.length;
+    const commit = await admin("upload/commit", JSON.stringify({ moves: Math.round(totals.moves * share), games: Math.round(totals.games * share) }));
     if (!commit.ok) throw new Error(`The trainer said: ${await commit.text()}`);
-    say("Sent. The trainer is saving its own progress, then testing yours on the same 128 games.");
+    say(`Sent ${models.length > 1 ? `model ${index + 1}` : "the model"}. The trainer is saving its own progress, then testing it on the same 128 games.`);
     totals.moves = 0;
     totals.games = 0;
     render();
@@ -293,9 +507,9 @@ async function send(): Promise<void> {
   } catch (err) {
     say((err as Error).message);
     await admin("upload/abort").catch(() => {});
-    btn.disabled = false;
   }
   busy = false;
+  setButtons();
 }
 
 /** Poll the trainer until it has tested the upload, then say whether it was kept. */
@@ -310,11 +524,12 @@ async function watchVerdict(since: number): Promise<void> {
     if (b.last && b.last.at > since) {
       say(
         b.last.kept
-          ? `Kept. Your model scored ${n(b.last.avg)} and beat the champion's ${n(b.last.champion)}. It is the new champion and the trainer continues from it.`
-          : `Not kept. Your model scored ${n(b.last.avg)}; the champion has ${n(b.last.champion)}. The trainer carried on with its own.`,
+          ? `Kept. It scored ${n(b.last.avg)} and beat the champion's ${n(b.last.champion)}. It is the new champion and the trainer continues from it.`
+          : `Not kept. It scored ${n(b.last.avg)}; the champion has ${n(b.last.champion)}. The trainer carried on with its own.`,
       );
+      if (b.last.kept && manifest?.record) manifest.record.eval.avg = b.last.avg;
       return;
     }
-    if (b.testing) say(b.testing.stage === "cand-eval" ? `The trainer is testing your model, ${pct(b.testing.progress)} of the games played.` : "The trainer is saving its own progress first.");
+    if (b.testing) say(b.testing.stage === "cand-eval" ? `The trainer is testing it, ${pct(b.testing.progress)} of the games played.` : "The trainer is saving its own progress first.");
   }
 }

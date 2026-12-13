@@ -191,3 +191,6 @@ td.empty { text-align: left; color: var(--color-muted); padding-block: var(--spa
 }
 .admin input:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
 .admin-test { display: grid; gap: var(--space-2xs); }
+.ranking { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-3xs); max-width: 22rem; }
+.ranking li { display: flex; justify-content: space-between; gap: var(--space-md); padding-block: var(--space-2xs); border-top: var(--rule-hair) solid var(--color-rule); }
+.ranking li:first-child { color: var(--color-accent); }
