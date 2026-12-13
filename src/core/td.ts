@@ -194,9 +194,8 @@ export class Learner {
           continue;
         }
         unpack(this.hi[t], this.lo[t], this.scratch);
-        const v = net.value(this.scratch);
+        const v = net.learn(this.scratch, this.nextTarget, alphaF);
         const delta = this.nextTarget - v;
-        net.update(this.scratch, alphaF * delta);
         this.totalUpdates++;
         used += 2;
         this.nextTarget = this.rew[t] + v + alpha * delta;

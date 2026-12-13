@@ -53,10 +53,13 @@ const INTERIM_SAVE_MS = 30 * 60_000;
  * during synchronous work, so the trainer cannot time itself there; this is
  * sized from Cloudflare's own CPU numbers: 2,400 units averaged about 3 ms of
  * CPU per invocation (Dec 2026, no CPU errors), so 5,000 lands near 6 ms and
- * leaves room under the 10 ms limit for saves and garbage collection.
+ * leaves room under the 10 ms limit for saves and garbage collection. At
+ * 5,000 Cloudflare measured p50 5.7 ms and p99 10.4 ms (no CPU errors). The
+ * learner's update then got ~9% cheaper per unit (NTupleNet.learn), so 5,400
+ * keeps the same CPU per alarm and turns the saving into moves.
  * Override with the UNITS variable.
  */
-const FREE_UNITS = 5_000;
+const FREE_UNITS = 5_400;
 const FILL_PER_STEP = 1 << 21;
 const LOAD_PER_STEP = 3;
 const SAVE_PER_STEP = 2;

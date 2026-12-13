@@ -148,6 +148,46 @@ export class NTupleNet {
   }
 
   /** Add delta to every weight that contributes to this board's value. */
+  private idx = new Int32Array(0);
+
+  /**
+   * One TD step on board c: read its value, then move every feature weight by
+   * rate * (target - value). Same result as value() then update(), but each
+   * weight's position is worked out once and the second touch hits the cache.
+   * Returns the value before the update.
+   */
+  learn(c: Uint8Array, target: number, rate: number): number {
+    const F = this.F;
+    if (this.idx.length !== F) this.idx = new Int32Array(F);
+    const idx = this.idx;
+    const pos = this.pos;
+    const fOff = this.fOff;
+    const w = this.w;
+    const b = this.stages.length ? this.stage(c) * this.stageSize : 0;
+    let s = 0;
+    if (this.uniform === 5) {
+      for (let f = 0, p = 0; f < F; f++, p += 5) {
+        const i = b + fOff[f] + ((c[pos[p]] << 16) | (c[pos[p + 1]] << 12) | (c[pos[p + 2]] << 8) | (c[pos[p + 3]] << 4) | c[pos[p + 4]]);
+        idx[f] = i;
+        s += w[i];
+      }
+    } else {
+      const fLen = this.fLen;
+      for (let f = 0, p = 0; f < F; f++) {
+        const len = fLen[f];
+        let k = 0;
+        for (let j = 0; j < len; j++) k = (k << 4) | c[pos[p + j]];
+        p += len;
+        const i = b + fOff[f] + k;
+        idx[f] = i;
+        s += w[i];
+      }
+    }
+    const step = rate * (target - s);
+    for (let f = 0; f < F; f++) w[idx[f]] += step;
+    return s;
+  }
+
   update(c: Uint8Array, delta: number): void {
     const pos = this.pos;
     const fOff = this.fOff;

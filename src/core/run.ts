@@ -71,6 +71,9 @@ export interface GenRecord {
   source?: "browser";
 }
 
+/** Training moves per test move in a generation. */
+export const GEN_PER_EVAL = 8;
+
 /** The fixed test games every generation plays. */
 export function evalSeeds(config: RunConfig): number[] {
   return Array.from({ length: config.evalGames }, (_, i) => mixSeed(config.seed, 7, i));
@@ -196,10 +199,12 @@ export class TrainingRun {
 
   /** Training moves this generation should run before its evaluation. */
   genMoves(): number {
-    // Keep evaluation near 1/8 of the work: an eval move costs ~4.5 units and a
-    // training move ~6.5, so train ~5x as many moves as the evaluation plays.
+    // Keep evaluation near 1/12 of the work: an eval move costs ~4.5 units and
+    // a training move ~6.5, so train ~8x as many moves as the evaluation plays.
+    // (It was 5x, about 1/8 of the work; the free plan's daily cap on alarms
+    // makes every unit spent on tests one not spent learning.)
     const evalMoves = this.state.config.evalGames * (this.state.lastEvalMoves || 300);
-    return Math.max(this.state.config.genMovesMin, Math.round(evalMoves * 5));
+    return Math.max(this.state.config.genMovesMin, Math.round(evalMoves * GEN_PER_EVAL));
   }
 
   /** Progress of the current phase, 0..1. */
