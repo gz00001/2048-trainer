@@ -3,6 +3,10 @@
   "name": "2048-trainer",
   "main": "src/worker/index.ts",
   "compatibility_date": "2026-11-01",
+  // No public workers.dev address. The site is https://2048bot.pages.dev,
+  // which reaches this Worker through a service binding (see pages/).
+  "workers_dev": false,
+  "preview_urls": false,
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",
