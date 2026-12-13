@@ -12,5 +12,7 @@ await Promise.all([
   build({ ...common, entryPoints: ["web/play-worker.ts"], outfile: `${out}/play-worker.js`, format: "esm" }),
   build({ ...common, entryPoints: ["web/styles.css"], outfile: `${out}/styles.css` }),
   copyFile("web/index.html", `${out}/index.html`),
+  copyFile("web/robots.txt", `${out}/robots.txt`),
+  copyFile("web/sitemap.xml", `${out}/sitemap.xml`),
 ]);
 console.log("built public/");
