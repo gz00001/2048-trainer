@@ -44,6 +44,8 @@ let manifest: Manifest | null = null;
 let models: Model[] = [];
 const flag = new Int32Array(new SharedArrayBuffer(4));
 let workers: Worker[] = [];
+/** One promise per training thread, settled when that thread reports it has stopped. */
+let threadsStopped: Promise<void>[] = [];
 let training = false;
 let busy = false;
 let totals = { moves: 0, games: 0, since: 0, sinceMoves: 0 };
@@ -301,10 +303,16 @@ function startTraining(): void {
     // With both, fold the GPU's learning into model 1 every few seconds so the two train one model.
     if (device === "both") mergeTimer = window.setInterval(() => void merge(true), 5000);
   }
+  threadsStopped = [];
   if (device !== "gpu") for (const w of workers) {
+    // Made before the thread starts: a thread with no games stops at once, and
+    // its "stopped" must not be missed.
+    let stopped!: () => void;
+    threadsStopped.push(new Promise<void>((res) => (stopped = res)));
     w.onmessage = (e) => {
       const m = e.data;
-      if (m.type === "progress") {
+      if (m.type === "stopped") stopped();
+      else if (m.type === "progress") {
         totals.moves += m.moves;
         totals.sinceMoves += m.moves;
         totals.games += m.games;
@@ -368,19 +376,6 @@ function merge(resume: boolean): Promise<void> {
 
 /** Stop every thread and wait until each one has left its loop. */
 async function stopTraining(): Promise<void> {
-  // Listen for the threads' "stopped" before anything else is awaited, or it is missed.
-  const cpuDone = Promise.all(
-    (device === "gpu" ? [] : workers).map(
-      (w) =>
-        new Promise<void>((res) => {
-          const prev = w.onmessage;
-          w.onmessage = (e) => {
-            prev?.call(w, e);
-            if (e.data.type === "stopped") res();
-          };
-        }),
-    ),
-  );
   Atomics.store(flag, 0, 0);
   training = false;
   clearInterval(gpuTimer);
@@ -389,7 +384,10 @@ async function stopTraining(): Promise<void> {
     if (merging) await merging;
     await merge(false);
   }
-  await cpuDone;
+  // Threads finish their current slice within a fraction of a second; never let
+  // a lost message leave the page stuck on "Training".
+  await Promise.race([Promise.all(threadsStopped), new Promise((res) => setTimeout(res, 5000))]);
+  threadsStopped = [];
   $("train-btn").textContent = "Start training";
   $("bar-status").textContent = "Training stopped";
   setButtons();
