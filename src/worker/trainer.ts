@@ -10,7 +10,7 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import { chunkCount, decodeChunk, encodeChunk, CHUNK_FLOATS } from "../core/codec.ts";
-import { NETS } from "../core/ntuple.ts";
+import { NETS, netSize, stageSize } from "../core/ntuple.ts";
 import { DEFAULT_CONFIG, TrainingRun, type GenRecord, type RunConfig, type RunState } from "../core/run.ts";
 import { PLANS, budget, fetchAccountUsage, freshUsage, utcDay, type Plan, type PlanLimits, type Usage } from "./governor.ts";
 
@@ -41,20 +41,37 @@ interface Control {
   fraction: number | null;
 }
 
-type Mode = "boot" | "init" | "load" | "ready" | "save" | "sleep";
+type Mode = "boot" | "migrate" | "init" | "load" | "ready" | "save" | "sleep";
 
 /** Save progress at least this often, so an eviction loses little. */
 const INTERIM_SAVE_MS = 30 * 60_000;
 /**
  * Work units per alarm on the free plan. The Workers clock does not advance
  * during synchronous work, so the trainer cannot time itself there; this is
- * sized from Cloudflare's own CPU numbers to sit well under the 10 ms limit.
+ * sized from Cloudflare's own CPU numbers: 2,400 units averaged about 3 ms of
+ * CPU per invocation (Dec 2026, no CPU errors), so 5,000 lands near 6 ms and
+ * leaves room under the 10 ms limit for saves and garbage collection.
  * Override with the UNITS variable.
  */
-const FREE_UNITS = 2_400;
+const FREE_UNITS = 5_000;
 const FILL_PER_STEP = 1 << 21;
 const LOAD_PER_STEP = 3;
 const SAVE_PER_STEP = 2;
+/** Chunk rows copied per step while upgrading a net to more stages. */
+const MIGRATE_PER_STEP = 2;
+
+/**
+ * True if weights of net `from` can become net `to` by copying its tables into
+ * every new stage: same tuples, and `from` has fewer stages. The copy plays
+ * exactly like the original, so the champion and its scores stay valid.
+ */
+function upgradable(from: string, to: string): boolean {
+  const a = NETS[from];
+  const b = NETS[to];
+  if (!a || !b || from === to) return false;
+  if (JSON.stringify(a.tuples) !== JSON.stringify(b.tuples)) return false;
+  return (a.stages?.length ?? 0) === 0 && (b.stages?.length ?? 0) > 0;
+}
 
 export class Trainer extends DurableObject<Env> {
   private sql: SqlStorage;
@@ -100,6 +117,8 @@ export class Trainer extends DurableObject<Env> {
       this.control = this.kvGet<Control>("control") ?? this.control;
       this.slots = this.kvGet<Slots>("slots");
       this.config = { ...DEFAULT_CONFIG, ...(this.kvGet<Partial<RunConfig>>("config") ?? {}) };
+      // A saved config on an older single-stage net follows the default's upgrade.
+      if (upgradable(this.config.net, DEFAULT_CONFIG.net)) this.config.net = DEFAULT_CONFIG.net;
       if (this.slots?.championGen != null) {
         const row = this.q("SELECT rec FROM gens WHERE gen = ?", this.slots.championGen)[0];
         this.championRec = row ? (JSON.parse(row.rec as string) as GenRecord) : null;
@@ -256,6 +275,8 @@ export class Trainer extends DurableObject<Env> {
         }
         return 0;
       }
+      case "migrate":
+        return this.migrateStep();
       case "load":
         return this.loadStep();
       case "save":
@@ -304,9 +325,14 @@ export class Trainer extends DurableObject<Env> {
 
   private boot(): void {
     const spec = NETS[this.config.net];
-    const size = spec.tuples.reduce((s, t) => s + 16 ** t.length, 0);
-    this.weights = new Float32Array(size);
+    const size = netSize(spec);
     this.cursor = 0;
+    if (this.slots && this.slots.latest !== null && upgradable(this.slots.net, this.config.net)) {
+      this.mode = "migrate";
+      this.log(`upgrading ${this.slots.net} to ${this.config.net}: copying the tables into the new stage`);
+      return;
+    }
+    this.weights = new Float32Array(size);
     if (this.slots && this.slots.latest !== null && this.slots.net === this.config.net) {
       this.mode = "load";
       this.log(`loading slot ${this.slots.latest}`);
@@ -322,6 +348,41 @@ export class Trainer extends DurableObject<Env> {
       this.kvPut("slots", this.slots);
       this.mode = "init";
     }
+  }
+
+  /**
+   * Copy each saved chunk of both slots into the new stages, a few rows per
+   * step to stay inside the CPU limit. Idempotent, so an eviction midway just
+   * starts it over. The slots switch to the new net in one transaction at the end.
+   */
+  private migrateStep(): number {
+    const slots = this.slots!;
+    const old = slots.chunks;
+    const spec = NETS[this.config.net];
+    const total = chunkCount(netSize(spec));
+    const per = stageSize(spec) / CHUNK_FLOATS;
+    if (!Number.isInteger(per) || per !== old) throw new Error("stage tables must fill whole chunks");
+    const used = [slots.latest, slots.champion].filter((x, i, a): x is number => x !== null && a.indexOf(x) === i);
+    for (let k = 0; k < MIGRATE_PER_STEP && this.cursor < total - old; k++, this.cursor++) {
+      const dst = old + this.cursor;
+      const src = dst % old;
+      for (const slot of used) {
+        this.q("INSERT OR REPLACE INTO weights (slot, chunk, data) SELECT slot, ?, data FROM weights WHERE slot = ? AND chunk = ?", dst, slot, src);
+      }
+    }
+    if (this.cursor < total - old) return 0;
+    this.ctx.storage.transactionSync(() => {
+      for (const slot of used) {
+        const st = this.kvGet<RunState>(`run:${slot}`);
+        if (st) this.kvPut(`run:${slot}`, { ...st, config: { ...st.config, net: this.config.net } });
+      }
+      slots.net = this.config.net;
+      slots.chunks = total;
+      this.kvPut("slots", slots);
+    });
+    this.log(`upgrade done: ${this.config.net}, ${total} chunks a slot`);
+    this.mode = "boot";
+    return 0;
   }
 
   private loadStep(): number {

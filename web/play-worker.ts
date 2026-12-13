@@ -4,7 +4,7 @@
  */
 import { canMove, maxExp, move, newGame, spawn, tileValue } from "../src/core/board.ts";
 import { decodeChunk } from "../src/core/codec.ts";
-import { NTupleNet, type NetSpec } from "../src/core/ntuple.ts";
+import { NTupleNet, netSize, stageSize, type NetSpec } from "../src/core/ntuple.ts";
 import { Rng } from "../src/core/rng.ts";
 import { Searcher } from "../src/core/search.ts";
 
@@ -28,6 +28,36 @@ const post = (msg: unknown, transfer: Transferable[] = []) => (self as unknown a
 let net: NTupleNet | null = null;
 let searcher: Searcher | null = null;
 let gen = 0;
+/** Chunks of the later stages still to fetch, and the tile exponent that triggers it. */
+let rest: { gen: number; from: number; to: number; at: number; chunkFloats: number; w: Float32Array } | null = null;
+let restLoading: Promise<void> | null = null;
+
+/** Fetch the later stages' tables. Until they land, those boards use the first stage's copy. */
+function loadRest(): Promise<void> {
+  if (!rest) return Promise.resolve();
+  if (restLoading) return restLoading;
+  const r0 = rest;
+  const queue = Array.from({ length: r0.to - r0.from }, (_, i) => r0.from + i);
+  const worker = async () => {
+    const tmp = new Float32Array(r0.chunkFloats);
+    for (let i = queue.shift(); i !== undefined; i = queue.shift()) {
+      const res = await fetch(`/api/weights/${r0.gen}/${i}`);
+      if (!res.ok) throw new Error(`chunk ${i}: ${res.status}`);
+      // Decode aside, then copy in whole, so search never sees half a chunk.
+      const n = decodeChunk(await res.arrayBuffer(), tmp, 0);
+      r0.w.set(tmp.subarray(0, n), i * r0.chunkFloats);
+    }
+  };
+  restLoading = Promise.all([worker(), worker()])
+    .then(() => {
+      if (rest === r0) rest = null;
+    })
+    .catch(() => {})
+    .finally(() => {
+      restLoading = null;
+    });
+  return restLoading;
+}
 
 const board = new Uint8Array(16);
 const after = new Uint8Array(16);
@@ -50,12 +80,17 @@ async function load(hint: number): Promise<void> {
       post({ type: "ready", gen });
       return;
     }
-    const size = m.net.tuples.reduce((s, t) => s + 16 ** t.length, 0);
+    const size = netSize(m.net);
     const w = new Float32Array(size);
     if (m.fill) w.fill(m.fill);
+    // Load the first stage now. Later stages start as copies of it and are
+    // fetched only when a game gets close to needing them.
+    const stages = m.net.stages ?? [];
+    const per = stages.length ? stageSize(m.net) : size;
+    const first = Math.ceil(per / m.chunkFloats);
     let done = 0;
     let stale = false;
-    const queue = Array.from({ length: m.chunks }, (_, i) => i);
+    const queue = Array.from({ length: Math.min(first, m.chunks) }, (_, i) => i);
     const worker = async () => {
       for (let i = queue.shift(); i !== undefined && !stale; i = queue.shift()) {
         const r = await fetch(`/api/weights/${m.gen}/${i}`);
@@ -65,11 +100,13 @@ async function load(hint: number): Promise<void> {
         }
         if (!r.ok) throw new Error(`chunk ${i}: ${r.status}`);
         decodeChunk(await r.arrayBuffer(), w, i);
-        post({ type: "progress", done: ++done, total: m.chunks });
+        post({ type: "progress", done: ++done, total: Math.min(first, m.chunks) });
       }
     };
     await Promise.all([worker(), worker(), worker(), worker()]);
     if (stale) continue; // a newer champion landed mid-download
+    for (let k = 1; k <= stages.length; k++) w.copyWithin(k * per, 0, per);
+    rest = stages.length ? { gen: m.gen, from: Math.floor(per / m.chunkFloats), to: m.chunks, at: stages[0] - 1, chunkFloats: m.chunkFloats, w } : null;
     net = new NTupleNet(m.net, w);
     searcher = new Searcher(net, 20);
     gen = m.gen;
@@ -111,6 +148,7 @@ function step(timeMs: number): void {
   if (spawn(board, rng)) for (const i of empty) if (board[i] !== 0) spawnAt = i;
   moves++;
   over = !canMove(board);
+  if (rest && maxExp(board) >= rest.at) void loadRest();
   post(state({ before, dir: r.dir, values: r.values, depth: r.depth, nodes: r.nodes, ms: performance.now() - t0, spawnAt }));
 }
 
@@ -142,7 +180,7 @@ self.onmessage = (e: MessageEvent<In>) => {
     if (m.type === "load") load(m.hint).catch((err) => post({ type: "error", message: String(err?.message ?? err) }));
     else if (m.type === "new") start(m.seed);
     else if (m.type === "step") step(m.timeMs);
-    else if (m.type === "bench") bench(m.games, m.timeMs, m.seed);
+    else if (m.type === "bench") void loadRest().then(() => bench(m.games, m.timeMs, m.seed));
   } catch (err) {
     post({ type: "error", message: String((err as Error)?.message ?? err) });
   }

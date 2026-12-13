@@ -33,7 +33,7 @@ export interface RunConfig {
 }
 
 export const DEFAULT_CONFIG: RunConfig = {
-  net: "n5x8",
+  net: "n5x8s2",
   oi: 0,
   alpha: 0.1,
   alphaMin: 0.0125,
