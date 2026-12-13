@@ -98,6 +98,41 @@ async function admin(action: string, body?: BodyInit, json = true): Promise<Resp
 
 /* ------------------------------------------------------------- unlock */
 
+/**
+ * How many threads actually run in parallel here. Runs busy loops on more and
+ * more threads and stops adding once throughput stops rising: browsers like
+ * Safari report at most 8 cores, and Macs with more have both fast and slower
+ * cores, which both add throughput.
+ */
+async function measureCores(start: number): Promise<number> {
+  const src = `onmessage = (e) => { const end = performance.now() + e.data; let n = 0, x = 1; while (performance.now() < end) { for (let i = 0; i < 20000; i++) x = (x * 1103515245 + 12345) | 0; n++; } postMessage(n + (x & 0)); };`;
+  const url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
+  const run = async (n: number): Promise<number> => {
+    const ws = Array.from({ length: n }, () => new Worker(url));
+    // Let every thread start before timing, so slow startup doesn't count.
+    await Promise.all(ws.map((w) => new Promise<number>((res) => { w.onmessage = (e) => res(e.data); w.postMessage(50); })));
+    const counts = await Promise.all(ws.map((w) => new Promise<number>((res) => { w.onmessage = (e) => res(e.data); w.postMessage(400); })));
+    for (const w of ws) w.terminate();
+    return counts.reduce((a, b) => a + b, 0);
+  };
+  try {
+    let best = start;
+    let prev = await run(start);
+    for (let n = start + 2; n <= 32; n += 2) {
+      const t = await run(n);
+      // Slower cores add less, but still add; stop when two more threads add under 4%.
+      if (t < prev * 1.04) break;
+      best = n;
+      prev = t;
+    }
+    return best;
+  } catch {
+    return start;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 async function unlock(pw: string): Promise<boolean> {
   password = pw;
   const r = await admin("check");
@@ -113,9 +148,20 @@ async function unlock(pw: string): Promise<boolean> {
   $<HTMLInputElement>("games").value = String(cores);
   $<HTMLInputElement>("models").value = "1";
   setButtons();
-  say(
-    `This browser reports ${cores} cores. Some browsers report fewer than the computer has (Safari shows at most 8); if yours has more, raise Threads to match and keep this tab in front.`,
-  );
+  say(`This browser reports ${cores} cores.`);
+  // Safari reports at most 8 cores whatever the computer has, so measure.
+  if (cores <= 8 && crossOriginIsolated) {
+    say(`This browser reports ${cores} cores; measuring how many this computer really has.`);
+    void measureCores(cores).then((n) => {
+      if (n > cores && !models.length) $<HTMLInputElement>("threads").value = String(n);
+      $<HTMLInputElement>("games").value = String(Math.max(n, Number($<HTMLInputElement>("games").value) || 0));
+      say(
+        n > cores
+          ? `This browser reports ${cores} cores, but ${n} threads run faster than ${cores}, so Threads is set to ${n}. Keep this tab in front.`
+          : `This computer has about ${cores} cores to use.`,
+      );
+    });
+  }
   if (!crossOriginIsolated) {
     say("This browser blocked shared memory for this page, so training can't use several cores. Try Chrome, Edge or Firefox.");
     $<HTMLButtonElement>("load-btn").disabled = true;
