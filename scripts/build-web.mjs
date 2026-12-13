@@ -4,13 +4,17 @@ import { copyFile, mkdir, rm } from "node:fs/promises";
 
 const out = "public";
 await rm(out, { recursive: true, force: true });
-await mkdir(out, { recursive: true });
+await mkdir(`${out}/admin`, { recursive: true });
 
 const common = { bundle: true, minify: true, sourcemap: false, target: "es2022", logLevel: "warning" };
 await Promise.all([
   build({ ...common, entryPoints: ["web/app.ts"], outfile: `${out}/app.js`, format: "esm" }),
   build({ ...common, entryPoints: ["web/play-worker.ts"], outfile: `${out}/play-worker.js`, format: "esm" }),
   build({ ...common, entryPoints: ["web/styles.css"], outfile: `${out}/styles.css` }),
+  build({ ...common, entryPoints: ["web/admin/admin.ts"], outfile: `${out}/admin/admin.js`, format: "esm" }),
+  build({ ...common, entryPoints: ["web/admin/train-worker.ts"], outfile: `${out}/admin/train-worker.js`, format: "esm" }),
+  copyFile("web/admin/index.html", `${out}/admin/index.html`),
+  copyFile("web/_headers", `${out}/_headers`),
   copyFile("web/index.html", `${out}/index.html`),
   copyFile("web/robots.txt", `${out}/robots.txt`),
   copyFile("web/sitemap.xml", `${out}/sitemap.xml`),

@@ -32,7 +32,8 @@ export default {
     if (!url.pathname.startsWith("/api/")) return env.ASSETS.fetch(req);
 
     if (url.pathname.startsWith("/api/admin/")) {
-      const token = env.ADMIN_TOKEN;
+      // Reset wipes everything, so it takes its own secret, not the admin password.
+      const token = url.pathname === "/api/admin/reset" ? env.RESET_TOKEN : env.ADMIN_TOKEN;
       const auth = req.headers.get("authorization") ?? "";
       if (!token || auth !== `Bearer ${token}`) return new Response("unauthorized", { status: 401 });
       if (req.method !== "POST") return new Response("POST only", { status: 405 });

@@ -177,3 +177,17 @@ td.empty { text-align: left; color: var(--color-muted); padding-block: var(--spa
   .tile, .meter span, .t-bar span { transition: none; }
   .face.pop, .face.bump { animation: none; }
 }
+
+/* Admin page */
+.admin { display: grid; gap: var(--space-lg); padding-block: var(--space-xl); }
+.admin-gate, .admin-panel { display: grid; gap: var(--space-md); }
+.admin-panel[hidden], .admin-gate[hidden] { display: none; }
+.admin h1 { font-size: var(--text-display); font-weight: 400; margin: 0; }
+.admin-head { display: grid; gap: var(--space-2xs); }
+.admin input[type="password"], .admin input[type="number"] {
+  font: inherit; color: var(--color-ink); background: var(--color-paper-2);
+  border: var(--rule-hair) solid var(--color-rule-2); border-radius: var(--radius-card);
+  padding: var(--space-xs) var(--space-sm); min-width: 0;
+}
+.admin input:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+.admin-test { display: grid; gap: var(--space-2xs); }

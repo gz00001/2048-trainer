@@ -91,9 +91,24 @@ export class Learner {
   private after = new Uint8Array(16);
   private scratch = new Uint8Array(16);
   private picker = new GreedyPicker();
-  private hi = new Int32Array(MAX_TRAJECTORY);
-  private lo = new Int32Array(MAX_TRAJECTORY);
-  private rew = new Float32Array(MAX_TRAJECTORY);
+  // Trajectory of the current game. Starts small and doubles as the game runs
+  // long, so hundreds of learners can run side by side.
+  private hi = new Int32Array(4096);
+  private lo = new Int32Array(4096);
+  private rew = new Float32Array(4096);
+
+  private grow(): void {
+    const n = Math.min(MAX_TRAJECTORY, this.hi.length * 2);
+    const hi = new Int32Array(n);
+    const lo = new Int32Array(n);
+    const rew = new Float32Array(n);
+    hi.set(this.hi);
+    lo.set(this.lo);
+    rew.set(this.rew);
+    this.hi = hi;
+    this.lo = lo;
+    this.rew = rew;
+  }
   private T = 0;
 
   /** 0 = playing, 1 = learning backward over the finished game. */
@@ -162,6 +177,7 @@ export class Learner {
         }
         used += this.picker.units;
         const t = this.T++;
+        if (t >= this.hi.length) this.grow();
         this.hi[t] = packHi(this.after);
         this.lo[t] = packLo(this.after);
         this.rew[t] = this.picker.reward;

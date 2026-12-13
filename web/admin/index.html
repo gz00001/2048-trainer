@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Train locally: 2048 Trainer</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/admin/admin.js"></script>
+</head>
+<body>
+  <header class="bar">
+    <div class="container bar-in">
+      <a class="mark" href="/">2048 Trainer</a>
+      <p class="bar-status" id="bar-status" aria-live="polite">Admin</p>
+    </div>
+  </header>
+
+  <main class="container admin">
+    <section class="admin-gate" id="gate" aria-labelledby="gate-title">
+      <h1 id="gate-title">Train on this computer</h1>
+      <p class="help">Trains on every core of this computer. When you stop, it sends the model to the trainer, which keeps it only if it beats the champion.</p>
+      <form class="bench-form" id="gate-form">
+        <label class="field">Password
+          <input type="password" id="pw" autocomplete="current-password" required>
+        </label>
+        <button type="submit" class="btn" id="gate-btn">Unlock</button>
+      </form>
+      <p class="bench-out" id="gate-out" aria-live="polite"></p>
+    </section>
+
+    <section class="admin-panel" id="panel" hidden aria-labelledby="panel-title">
+      <div class="admin-head">
+        <h1 id="panel-title">Train on this computer</h1>
+        <p class="help" id="panel-note">Starts from the current champion.</p>
+      </div>
+
+      <form class="bench-form" id="train-form">
+        <label class="field">Threads
+          <input type="number" id="threads" min="1" max="64" step="1">
+        </label>
+        <label class="field">Games at once
+          <input type="number" id="games" min="1" max="500" step="1">
+        </label>
+        <label class="field">Learning rate
+          <input type="number" id="alpha" min="0.001" max="0.5" step="0.001">
+        </label>
+        <button type="button" class="btn" id="load-btn">Download champion</button>
+        <button type="button" class="btn" id="train-btn" disabled>Start training</button>
+        <button type="button" class="btn btn--quiet" id="test-btn" disabled>Test it</button>
+        <button type="button" class="btn btn--quiet" id="send-btn" disabled>Send to trainer</button>
+      </form>
+      <div class="meter meter--wide" aria-hidden="true"><span id="meter"></span></div>
+      <p class="bench-out" id="msg" aria-live="polite"></p>
+
+      <dl class="now">
+        <div><dt>Speed</dt><dd class="num" id="s-speed">0<span class="u"> moves/s</span></dd></div>
+        <div><dt>Moves trained here</dt><dd class="num" id="s-moves">0</dd></div>
+        <div><dt>Games trained here</dt><dd class="num" id="s-games">0</dd></div>
+        <div><dt>Last 500 games</dt><dd class="num" id="s-avg">None yet</dd></div>
+        <div><dt>Reached 4096</dt><dd class="num" id="s-4096">None yet</dd></div>
+        <div><dt>Reached 8192</dt><dd class="num" id="s-8192">None yet</dd></div>
+      </dl>
+
+      <div class="admin-test">
+        <p class="stat-label">Test games (the same 128 the trainer uses)</p>
+        <p class="stat-fig num" id="t-avg">Not run</p>
+        <p class="stat-note" id="t-note">Champion: loading.</p>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

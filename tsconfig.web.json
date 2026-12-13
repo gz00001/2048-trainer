@@ -4,5 +4,5 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "types": []
   },
-  "include": ["web/*.ts", "src/core"]
+  "include": ["web/*.ts", "web/admin/*.ts", "src/core"]
 }

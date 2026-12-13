@@ -10,8 +10,9 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import { chunkCount, decodeChunk, encodeChunk, CHUNK_FLOATS } from "../core/codec.ts";
-import { NETS, netSize, stageSize } from "../core/ntuple.ts";
-import { DEFAULT_CONFIG, TrainingRun, type GenRecord, type RunConfig, type RunState } from "../core/run.ts";
+import { NETS, NTupleNet, netSize, stageSize } from "../core/ntuple.ts";
+import { DEFAULT_CONFIG, TrainingRun, evalSeeds, type GenRecord, type RunConfig, type RunState } from "../core/run.ts";
+import { Evaluator, summarize } from "../core/td.ts";
 import { PLANS, budget, fetchAccountUsage, freshUsage, utcDay, type Plan, type PlanLimits, type Usage } from "./governor.ts";
 
 export interface Env {
@@ -24,6 +25,8 @@ export interface Env {
   ADMIN_TOKEN?: string;
   CF_API_TOKEN?: string;
   CF_ACCOUNT_ID?: string;
+  /** Separate secret for /api/admin/reset, which wipes all weights. Unset: reset is off. */
+  RESET_TOKEN?: string;
 }
 
 interface Slots {
@@ -41,7 +44,7 @@ interface Control {
   fraction: number | null;
 }
 
-type Mode = "boot" | "migrate" | "init" | "load" | "ready" | "save" | "sleep";
+type Mode = "boot" | "migrate" | "init" | "load" | "ready" | "save" | "sleep" | "cand-load" | "cand-eval";
 
 /** Save progress at least this often, so an eviction loses little. */
 const INTERIM_SAVE_MS = 30 * 60_000;
@@ -89,6 +92,12 @@ export class Trainer extends DurableObject<Env> {
   private cursor = 0;
   private saving: { slot: number; interim: boolean; rec: GenRecord | null; state: RunState } | null = null;
   private lastSaveAt = Date.now();
+  /** Weights arriving from the admin page: slot being written and chunks received. */
+  private upload: { slot: number; got: Set<number>; startedAt: number } | null = null;
+  /** Uploaded weights waiting to be tested against the champion (persisted as "candidate"). */
+  private cand: { slot: number; moves: number; games: number } | null = null;
+  private candEval: Evaluator | null = null;
+  private candResult: { at: number; avg: number; champion: number; kept: boolean } | null = null;
 
   private units = 400;
   private unitsPerMs = 0;
@@ -119,6 +128,8 @@ export class Trainer extends DurableObject<Env> {
       this.config = { ...DEFAULT_CONFIG, ...(this.kvGet<Partial<RunConfig>>("config") ?? {}) };
       // A saved config on an older single-stage net follows the default's upgrade.
       if (upgradable(this.config.net, DEFAULT_CONFIG.net)) this.config.net = DEFAULT_CONFIG.net;
+      this.cand = this.kvGet<{ slot: number; moves: number; games: number }>("candidate");
+      this.candResult = this.kvGet("candidateResult");
       if (this.slots?.championGen != null) {
         const row = this.q("SELECT rec FROM gens WHERE gen = ?", this.slots.championGen)[0];
         this.championRec = row ? (JSON.parse(row.rec as string) as GenRecord) : null;
@@ -275,6 +286,10 @@ export class Trainer extends DurableObject<Env> {
         }
         return 0;
       }
+      case "cand-load":
+        return this.candLoadStep();
+      case "cand-eval":
+        return this.candEvalStep();
       case "migrate":
         return this.migrateStep();
       case "load":
@@ -282,6 +297,12 @@ export class Trainer extends DurableObject<Env> {
       case "save":
         return this.saveStep();
       case "ready": {
+        // An upload left hanging (tab closed) is dropped.
+        if (this.upload && Date.now() - this.upload.startedAt > 15 * 60_000) {
+          this.upload = null;
+          this.log("browser upload timed out");
+        }
+        if (this.cand) return this.candStart();
         const run = this.run!;
         const r = run.step(this.units);
         this.usage.units += r.used;
@@ -413,7 +434,7 @@ export class Trainer extends DurableObject<Env> {
       rec = run.finished;
       run.beginNextGeneration();
     }
-    const slot = slots.champion === null ? (slots.latest === 0 ? 1 : 0) : 1 - slots.champion;
+    const slot = this.saveSlot();
     // Never resume from a slot that is half overwritten.
     if (slots.latest === slot) {
       slots.latest = slots.champion;
@@ -423,6 +444,18 @@ export class Trainer extends DurableObject<Env> {
     this.saving = { slot, interim, rec, state };
     this.cursor = 0;
     this.mode = "save";
+  }
+
+  /**
+   * Slot for the next save: never the champion's, nor one an upload or a
+   * waiting candidate holds. A slot other than the latest is best, so the
+   * latest stays whole while the new one is written.
+   */
+  private saveSlot(): number {
+    const slots = this.slots!;
+    const busy = new Set([slots.champion, this.upload?.slot, this.cand?.slot].filter((x): x is number => x != null));
+    const free = [0, 1, 2].filter((x) => !busy.has(x));
+    return free.find((x) => x !== slots.latest) ?? free[0];
   }
 
   private saveStep(): number {
@@ -453,6 +486,7 @@ export class Trainer extends DurableObject<Env> {
     this.saving = null;
     this.mode = "ready";
     if (s.interim) this.log(`checkpoint saved to slot ${s.slot}`);
+    if (this.cand) this.kvPut("usage", this.usage);
     return 0;
   }
 
@@ -551,6 +585,11 @@ export class Trainer extends DurableObject<Env> {
         alarmsLeft: b.alarmsLeft,
         nextAlarmAt: this.nextAlarmAt,
       },
+      browser: {
+        uploading: this.upload ? { got: this.upload.got.size } : null,
+        testing: this.cand ? { stage: this.mode, progress: this.candEval ? this.candEval.results.length / this.config.evalGames : 0 } : null,
+        last: this.candResult,
+      },
       events: this.events.slice(-12),
     };
   }
@@ -619,10 +658,168 @@ export class Trainer extends DurableObject<Env> {
       case "save":
         if (this.mode === "ready" && this.run?.phase === "train") this.beginSave(true);
         break;
-      default:
+      case "check":
+        return Response.json({ ok: true, net: this.slots?.net ?? null, mode: this.mode, alpha: this.run?.state.alpha ?? null });
+      case "upload/begin":
+        return this.uploadBegin();
+      case "upload/abort":
+        if (this.upload) {
+          this.upload = null;
+          this.log("browser upload cancelled");
+        }
+        return Response.json({ ok: true });
+      case "upload/commit":
+        return this.uploadCommit(body);
+      default: {
+        const m = action.match(/^upload\/chunk\/(\d+)$/);
+        if (m) return this.uploadChunk(Number(m[1]), req);
         return new Response("unknown action", { status: 404 });
+      }
     }
     this.kvPut("control", this.control);
     return Response.json(this.status());
+  }
+
+  // ------------------------------------------------- weights from the admin page
+
+  /**
+   * Weights trained on the admin page arrive in a slot of their own, so the
+   * trainer's own weights are never overwritten. After the upload the trainer
+   * saves its progress, tests the uploaded weights on the same fixed games,
+   * and keeps them only if they beat the champion. Otherwise it drops them and
+   * carries on from its own weights.
+   */
+  private uploadBegin(): Response {
+    const slots = this.slots;
+    if (!slots || slots.champion === null) return new Response("the trainer has no champion yet", { status: 409 });
+    if (this.cand) return new Response("an earlier upload is still being tested; try again in a few minutes", { status: 409 });
+    const busy = new Set([slots.champion, slots.latest, this.saving?.slot].filter((x): x is number => x != null));
+    const slot = [0, 1, 2].find((x) => !busy.has(x));
+    if (slot === undefined) return new Response("the trainer is saving; try again in a minute", { status: 409 });
+    this.upload = { slot, got: new Set(), startedAt: Date.now() };
+    this.log("receiving weights trained in the browser");
+    return Response.json({ ok: true, chunks: slots.chunks, chunkFloats: CHUNK_FLOATS, net: slots.net, championAvg: this.championRec?.eval.avg ?? null });
+  }
+
+  private async uploadChunk(i: number, req: Request): Promise<Response> {
+    const u = this.upload;
+    const slots = this.slots!;
+    if (!u) return new Response("no upload in progress", { status: 409 });
+    if (i >= slots.chunks) return new Response("chunk out of range", { status: 400 });
+    const bytes = await req.arrayBuffer();
+    // Check it decodes to the right length before storing it.
+    const expect = Math.min(CHUNK_FLOATS, netSize(NETS[slots.net]) - i * CHUNK_FLOATS);
+    try {
+      const n = decodeChunk(bytes, new Float32Array(CHUNK_FLOATS), 0);
+      if (n !== expect) throw new Error("wrong length");
+    } catch {
+      return new Response("bad chunk", { status: 400 });
+    }
+    this.q("INSERT OR REPLACE INTO weights (slot, chunk, data) VALUES (?, ?, ?)", u.slot, i, bytes);
+    u.got.add(i);
+    return Response.json({ ok: true, got: u.got.size });
+  }
+
+  private uploadCommit(body: Record<string, unknown>): Response {
+    const u = this.upload;
+    const slots = this.slots!;
+    if (!u) return new Response("no upload in progress", { status: 409 });
+    if (u.got.size !== slots.chunks) return new Response(`missing parts: have ${u.got.size} of ${slots.chunks}`, { status: 400 });
+    const moves = Math.max(0, Math.floor(Number(body.moves) || 0));
+    const games = Math.max(0, Math.floor(Number(body.games) || 0));
+    this.cand = { slot: u.slot, moves, games };
+    this.kvPut("candidate", this.cand);
+    this.upload = null;
+    this.log(`browser weights received (${moves.toLocaleString("en-US")} moves); testing them against the champion next`);
+    return Response.json({ ok: true });
+  }
+
+  /** From ready: save the trainer's own progress, then load the candidate in place of it. */
+  private candStart(): number {
+    if (this.run && this.movedSinceSave() > 0) {
+      this.beginSave(true);
+      return 0;
+    }
+    // Two 67 MB nets do not fit in 128 MB, so drop the trainer's copy first; it is saved.
+    this.run = null;
+    this.weights = null;
+    this.weights = new Float32Array(netSize(NETS[this.slots!.net]));
+    this.cursor = 0;
+    this.mode = "cand-load";
+    return 0;
+  }
+
+  private candLoadStep(): number {
+    const slots = this.slots!;
+    const c = this.cand!;
+    for (let k = 0; k < LOAD_PER_STEP && this.cursor < slots.chunks; k++, this.cursor++) {
+      const row = this.q("SELECT data FROM weights WHERE slot = ? AND chunk = ?", c.slot, this.cursor)[0];
+      if (!row) {
+        this.candDrop("uploaded weights were incomplete; dropped them");
+        return 0;
+      }
+      decodeChunk(row.data as ArrayBuffer, this.weights!, this.cursor);
+    }
+    if (this.cursor >= slots.chunks) {
+      const net = new NTupleNet(NETS[slots.net], this.weights!);
+      this.candEval = new Evaluator(net, evalSeeds(this.config));
+      this.mode = "cand-eval";
+      this.log("testing the browser weights on the 128 test games");
+    }
+    return 0;
+  }
+
+  private candEvalStep(): number {
+    const ev = this.candEval!;
+    const used = ev.step(this.units);
+    this.usage.units += used;
+    if (!ev.done) return used;
+    const result = summarize(ev.results);
+    const c = this.cand!;
+    const slots = this.slots!;
+    const champAvg = this.championRec?.eval.avg ?? 0;
+    const state = this.kvGet<RunState>(`run:${slots.latest}`);
+    if (!state) {
+      this.candDrop("could not find the trainer's own state; dropped the browser weights");
+      return used;
+    }
+    const run = new TrainingRun(state, this.weights!);
+    const rec = run.adoptIfBetter(result, c);
+    this.candResult = { at: Date.now(), avg: result.avg, champion: champAvg, kept: !!rec };
+    this.kvPut("candidateResult", this.candResult);
+    if (!rec) {
+      this.candDrop(`browser weights scored ${Math.round(result.avg)}, not better than the champion's ${Math.round(champAvg)}; kept the trainer's own`);
+      return used;
+    }
+    run.beginNextGeneration();
+    this.ctx.storage.transactionSync(() => {
+      this.kvPut(`run:${c.slot}`, run.state);
+      this.q("INSERT OR REPLACE INTO gens (gen, rec) VALUES (?, ?)", rec.gen, JSON.stringify(rec));
+      slots.latest = c.slot;
+      slots.champion = c.slot;
+      slots.championGen = rec.gen;
+      this.kvPut("slots", slots);
+      this.q("DELETE FROM kv WHERE k = 'candidate'");
+    });
+    this.championRec = rec;
+    this.run = run;
+    this.cand = null;
+    this.candEval = null;
+    this.savedMoves = run.state.totals.moves;
+    this.lastSaveAt = Date.now();
+    this.mode = "ready";
+    this.log(`gen ${rec.gen}: browser weights scored ${Math.round(result.avg)}, beating ${Math.round(champAvg)} (new champion)`);
+    return used;
+  }
+
+  /** Forget the candidate and reload the trainer's own weights. */
+  private candDrop(msg: string): void {
+    this.q("DELETE FROM kv WHERE k = 'candidate'");
+    this.cand = null;
+    this.candEval = null;
+    this.run = null;
+    this.weights = null;
+    this.mode = "boot";
+    this.log(msg);
   }
 }

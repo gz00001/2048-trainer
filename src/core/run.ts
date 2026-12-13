@@ -67,6 +67,13 @@ export interface GenRecord {
   lookaheadMs?: number;
   /** True if this generation's plateau raised the lookahead time. */
   lookaheadRaised?: boolean;
+  /** "browser" if this champion was trained on the admin page, not by the trainer. */
+  source?: "browser";
+}
+
+/** The fixed test games every generation plays. */
+export function evalSeeds(config: RunConfig): number[] {
+  return Array.from({ length: config.evalGames }, (_, i) => mixSeed(config.seed, 7, i));
 }
 
 /** Lookahead time per move (ms) the bot plays with, raised one step per plateau. */
@@ -212,7 +219,7 @@ export class TrainingRun {
       }
       this.syncTotals();
       if (this.learner.totalMoves >= target) {
-        const seeds = Array.from({ length: this.state.config.evalGames }, (_, i) => mixSeed(this.state.config.seed, 7, i));
+        const seeds = evalSeeds(this.state.config);
         this.evaluator = new Evaluator(this.net, seeds);
       }
       return { used, event: "none" };
@@ -262,6 +269,39 @@ export class TrainingRun {
     }
     rec.lookaheadMs = this.lookaheadMs;
     this.finished = rec;
+  }
+
+  /**
+   * Weights trained elsewhere (the admin page) now sit in this run's net and
+   * scored `ev` on the fixed test games. If that beats the champion, they end
+   * the current generation as its champion and training continues from them.
+   * Returns the record, or null if they lost (the caller then drops them).
+   */
+  adoptIfBetter(ev: EvalSummary, extra: { moves: number; games: number }): GenRecord | null {
+    const s = this.state;
+    if (s.champion && !(ev.avg > s.champion.avg)) return null;
+    s.totals.moves += extra.moves;
+    s.totals.games += extra.games;
+    this.learner.totalMoves = s.totals.moves;
+    this.learner.totalGames = s.totals.games;
+    const rec: GenRecord = {
+      gen: s.gen,
+      endedAt: Date.now(),
+      totalGames: s.totals.games,
+      totalMoves: s.totals.moves,
+      alpha: s.alpha,
+      train: s.train,
+      eval: ev,
+      champion: true,
+      lookaheadMs: this.lookaheadMs,
+      source: "browser",
+    };
+    s.champion = { gen: s.gen, avg: ev.avg };
+    s.sinceChampion = 0;
+    s.lastEvalMoves = ev.avgMoves;
+    this.evaluator = null;
+    this.finished = rec;
+    return rec;
   }
 
   /** Call after the finished generation's weights and record are saved. */

@@ -10,7 +10,7 @@
     "dev": "npm run build:web && wrangler dev",
     "deploy": "npm run build:web && wrangler deploy",
     "deploy:pages": "npm run build:web && cd pages && wrangler pages deploy --project-name 2048bot --branch main",
-    "test": "node --test test/engine.test.ts test/governor.test.ts test/lookahead.test.ts test/stages.test.ts",
+    "test": "node --test test/engine.test.ts test/governor.test.ts test/lookahead.test.ts test/stages.test.ts test/adopt.test.ts",
     "bench": "node scripts/bench.ts",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.node.json && tsc -p tsconfig.web.json"
   },
