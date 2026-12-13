@@ -14,5 +14,6 @@ await Promise.all([
   copyFile("web/index.html", `${out}/index.html`),
   copyFile("web/robots.txt", `${out}/robots.txt`),
   copyFile("web/sitemap.xml", `${out}/sitemap.xml`),
+  copyFile("web/86c30e3e138a0d73d293058cd49cb8e6.txt", `${out}/86c30e3e138a0d73d293058cd49cb8e6.txt`),
 ]);
 console.log("built public/");
