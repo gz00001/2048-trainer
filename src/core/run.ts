@@ -36,7 +36,8 @@ export const DEFAULT_CONFIG: RunConfig = {
   net: "n5x8s2",
   oi: 0,
   alpha: 0.1,
-  alphaMin: 0.0125,
+  // Local tests from a strong champion kept gaining down to about 0.0015.
+  alphaMin: 0.0015,
   patience: 4,
   lookaheadPatience: 10,
   restarts: 0,
@@ -133,6 +134,8 @@ export class TrainingRun {
 
   constructor(state: RunState, weights?: Float32Array) {
     this.state = state;
+    // Runs saved before the floor was lowered keep their old, higher floor otherwise.
+    state.config.alphaMin = Math.min(state.config.alphaMin, DEFAULT_CONFIG.alphaMin);
     this.spec = NETS[state.config.net];
     if (!this.spec) throw new Error(`unknown net ${state.config.net}`);
     this.net = new NTupleNet(this.spec, weights);
