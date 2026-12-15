@@ -1,6 +1,6 @@
 // Draws the tab icon: four tiles on the site's dark ground, ordered the way the
 // bot snakes its tiles (largest in the corner, in the accent colour).
-// Writes web/favicon.svg, web/favicon.ico (16, 32, 48) and web/apple-touch-icon.png (180).
+// Writes web/favicon.svg (the tab icon) and web/apple-touch-icon.png (180, for iOS home screens).
 // Run with: node scripts/make-icons.mjs
 import { writeFile } from "node:fs/promises";
 import { deflateSync } from "node:zlib";
@@ -83,27 +83,6 @@ function png(size, square) {
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(rows)), chunk("IEND", Buffer.alloc(0))]);
 }
 
-function ico(sizes) {
-  const images = sizes.map((s) => png(s));
-  const head = Buffer.alloc(6 + 16 * sizes.length);
-  head.writeUInt16LE(0, 0);
-  head.writeUInt16LE(1, 2);
-  head.writeUInt16LE(sizes.length, 4);
-  let offset = head.length;
-  sizes.forEach((s, i) => {
-    const e = 6 + 16 * i;
-    head[e] = s >= 256 ? 0 : s;
-    head[e + 1] = s >= 256 ? 0 : s;
-    head.writeUInt16LE(1, e + 4);
-    head.writeUInt16LE(32, e + 6);
-    head.writeUInt32LE(images[i].length, e + 8);
-    head.writeUInt32LE(offset, e + 12);
-    offset += images[i].length;
-  });
-  return Buffer.concat([head, ...images]);
-}
-
 await writeFile("web/favicon.svg", svg);
-await writeFile("web/favicon.ico", ico([16, 32, 48]));
 await writeFile("web/apple-touch-icon.png", png(180, true));
-console.log("wrote web/favicon.svg, web/favicon.ico, web/apple-touch-icon.png");
+console.log("wrote web/favicon.svg, web/apple-touch-icon.png");
