@@ -83,6 +83,7 @@ async function poll(): Promise<void> {
     }
     renderStatus();
     renderChart();
+    renderBestTiles();
     renderLog();
     player.sync(status.champion ? status.champion.gen : null);
   } catch {
@@ -92,6 +93,7 @@ async function poll(): Promise<void> {
       player.unreachable();
       $("chart").innerHTML = `<p class="chart-msg">Couldn't load the training history. It will retry in 20 seconds.</p>`;
       $("chart").dataset.state = "error";
+      $("best-tiles").innerHTML = `<li class="best-empty">Couldn't load the generations. It will retry shortly.</li>`;
     }
   }
 }
@@ -255,6 +257,37 @@ function renderChart(): void {
     hover.setAttribute("visibility", "hidden");
     read.textContent = describe(last);
   };
+}
+
+/** Largest tile any test game reached, or 0 if none got to 1024 (the smallest one recorded). */
+function bestTile(h: GenRecord): number {
+  return Math.max(0, ...Object.entries(h.eval.reach).filter(([, share]) => share > 0).map(([tile]) => Number(tile)));
+}
+
+/** Newest generation shown in the tile grid, so it is only rebuilt when one finishes. */
+let bestTilesGen = -1;
+
+function renderBestTiles(): void {
+  const list = $("best-tiles");
+  if (!history.length) {
+    list.innerHTML = `<li class="best-empty">No generation has finished yet.</li>`;
+    bestTilesGen = -1;
+    return;
+  }
+  const last = history[history.length - 1];
+  if (bestTilesGen === last.gen) return;
+  bestTilesGen = last.gen;
+
+  const tiles = history.map((h) => ({ gen: h.gen, tile: bestTile(h) }));
+  const top = Math.max(...tiles.map((t) => t.tile));
+  const first = tiles.find((t) => t.tile === top)!;
+  $("best-note").textContent =
+    `The biggest tile each generation made in its ${last.eval.games} test games, newest first.` +
+    (top ? ` The record is ${n(top)}, first made by generation ${first.gen}.` : "");
+  list.innerHTML = tiles
+    .reverse()
+    .map((t) => `<li><span class="best-tile num" data-e="${t.tile ? Math.log2(t.tile) : 0}">${t.tile ? n(t.tile) : "&lt;1,024"}</span><span class="best-gen num">Gen ${t.gen}</span></li>`)
+    .join("");
 }
 
 function renderLog(): void {

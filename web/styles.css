@@ -27,7 +27,7 @@ body { font-weight: 300; }
 .console > * { min-width: 0; }
 @media (min-width: 64rem) {
   .console { grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); }
-  .log, .bench { grid-column: 1 / -1; }
+  .best, .log, .bench { grid-column: 1 / -1; }
 }
 
 .ticks {
@@ -151,7 +151,18 @@ body { font-weight: 300; }
 .track .cap { position: absolute; top: -3px; bottom: -3px; left: calc(var(--cap) * 100%); width: 1px; background: var(--color-ink-2); }
 .bar-row.is-full .fill { background: var(--color-accent); }
 
-.log-head, .bench-head { display: grid; gap: var(--space-xs); margin-bottom: var(--space-md); }
+.best-head, .log-head, .bench-head { display: grid; gap: var(--space-xs); margin-bottom: var(--space-md); }
+.best-wrap { max-height: 26rem; overflow-y: auto; }
+.best-wrap:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+.best-tiles { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(4rem, 1fr)); gap: var(--space-sm) var(--board-gap); }
+.best-tiles li { display: grid; gap: var(--space-2xs); text-align: center; }
+.best-tile { display: grid; place-items: center; min-height: 44px; border-radius: var(--radius-card); font-size: var(--text-sm); font-weight: 400; background: var(--color-accent); color: var(--color-accent-ink); }
+.best-tile[data-e="0"], .best-tile[data-e="10"] { background: var(--tile-1); color: var(--color-ink); }
+.best-tile[data-e="11"] { background: var(--tile-3); color: var(--color-ink); }
+.best-tile[data-e="12"] { background: var(--tile-5); color: var(--color-ink); }
+.best-tile[data-e="13"] { background: var(--tile-8); color: var(--color-paper); }
+.best-gen { font-size: var(--text-xs); color: var(--color-muted); }
+.best-tiles .best-empty { grid-column: 1 / -1; text-align: left; font-size: var(--text-sm); color: var(--color-muted); padding-block: var(--space-lg); }
 .table-wrap { overflow-x: auto; }
 .table-wrap:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
 table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
