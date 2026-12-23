@@ -118,13 +118,13 @@ body { font-weight: 300; }
 .seg input:checked + label { background: var(--color-accent); color: var(--color-accent-ink); }
 .seg input:focus-visible + label { outline: 2px solid var(--color-focus); outline-offset: 2px; }
 
-.train { display: grid; gap: var(--space-lg); align-content: start; }
+.train { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-lg); align-content: start; }
 .stat-label { font-size: var(--text-sm); color: var(--color-muted); }
 .stat-fig { font-size: var(--text-3xl); font-weight: 200; line-height: 1.1; font-variant-numeric: tabular-nums; }
 .stat-fig[data-state="empty"] { color: var(--color-muted); }
 .stat-note { font-size: var(--text-sm); color: var(--color-ink-2); max-width: 60ch; }
 
-.chart { margin: 0; display: grid; gap: var(--space-xs); }
+.chart { margin: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-xs); }
 .chart figcaption { display: flex; flex-wrap: wrap; gap: var(--space-md); align-items: center; font-size: var(--text-sm); color: var(--color-muted); }
 .chart-title { color: var(--color-ink); font-weight: 400; }
 .key { display: inline-flex; align-items: center; gap: var(--space-2xs); }
