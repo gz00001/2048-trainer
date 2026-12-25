@@ -13,9 +13,9 @@
 import { constants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { CHUNK_FLOATS, chunkCount, decodeChunk, encodeChunk } from "../src/core/codec.ts";
 
-export function grow(small: Float32Array, size: number): Float32Array {
+/** `w`: where to put the result, all zeros. */
+export function grow(small: Float32Array, size: number, w: Float32Array = new Float32Array(size)): Float32Array {
   if (size !== small.length * 16) throw new Error("the bigger network must add one cell to every pattern");
-  const w = new Float32Array(size);
   for (let i = 0; i < small.length; i++) if (small[i] !== 0) w.fill(small[i], i * 16, i * 16 + 16);
   return w;
 }
@@ -37,10 +37,10 @@ export async function packGrown(w: Float32Array, small: Float32Array): Promise<U
   return parts;
 }
 
-export function unpackGrown(parts: Uint8Array[], small: Float32Array, size: number): Float32Array {
+export function unpackGrown(parts: Uint8Array[], small: Float32Array, size: number, into?: Float32Array): Float32Array {
   if (parts.length !== chunkCount(size)) throw new Error("wrong number of weight chunks");
-  const w = grow(small, size);
-  const bits = new Uint32Array(w.buffer);
+  const w = grow(small, size, into);
+  const bits = new Uint32Array(w.buffer, w.byteOffset, w.length);
   const tmp = new Float32Array(CHUNK_FLOATS);
   const diff = new Uint32Array(tmp.buffer);
   parts.forEach((p, c) => {

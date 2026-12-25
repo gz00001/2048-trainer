@@ -1,11 +1,11 @@
 /**
- * Trains the big network (n6x8s2) in the background on one core, for days or
- * weeks. Made for a small computer such as a Raspberry Pi:
+ * Trains the big network (n6x8s2) in the background, for days or weeks. Made for a small computer such as a Raspberry Pi:
  *
  *   node scripts/train-big.ts --dir DIR --status FILE
  *
  * --dir      where the starting weights and the best network are kept
  * --status   a small JSON file rewritten every 2 s (put it in memory)
+ * --threads  how many processor cores to use (default 1)
  * --max-temp pause at this processor temperature in C (default 70), resume 8 lower
  *
  * The first run downloads the site's champion and grows it into the big
@@ -15,6 +15,8 @@
  * games instead of 128, because the gains left are smaller than the luck in
  * 128 games. The first 128 are the site's own test games, so `site` in the
  * status compares directly with the champion on the site.
+ *
+ * The threads share one copy of the weights: see crew.ts.
  *
  * Everything runs in memory. The best network is written to --dir at most once
  * a day, and when the program is stopped (SIGTERM), and only if it is new.
@@ -31,8 +33,10 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname, join } from "node:path";
 import { CHUNK_FLOATS, decodeChunk } from "../src/core/codec.ts";
 import { NETS, netSize, type NetSpec } from "../src/core/ntuple.ts";
+import { mixSeed } from "../src/core/rng.ts";
 import { DEFAULT_CONFIG, TrainingRun, evalSeeds, type RunState } from "../src/core/run.ts";
-import { Evaluator, summarize, type GameResult } from "../src/core/td.ts";
+import { summarize, type GameResult } from "../src/core/td.ts";
+import { Crew, sharedWeights } from "./crew.ts";
 import { grow, packGrown, unpackGrown } from "./grow.ts";
 import { readParts, writeParts } from "./parts.ts";
 
@@ -51,6 +55,7 @@ const need = (k: string): string => {
 };
 const dir = need("dir");
 const statusFile = need("status");
+const threads = Math.max(1, Math.floor(Number(args.get("threads") ?? 1)));
 const maxTemp = Number(args.get("max-temp") ?? 70);
 const testGames = Number(args.get("test-games") ?? 2000);
 const genMovesMin = Number(args.get("gen-moves") ?? 100_000_000);
@@ -146,17 +151,26 @@ const state: RunState = saved?.run ?? {
   ...TrainingRun.fresh({ ...DEFAULT_CONFIG, net: "n6x8s2", alpha: 0.005, evalGames: testGames, genMovesMin }),
 };
 const tests: Test[] = saved?.tests ?? [];
-const run = new TrainingRun(state, best ? unpackGrown(best, small, size) : grow(small, size));
+const weights = sharedWeights("n6x8s2");
+const run = new TrainingRun(state, best ? unpackGrown(best, small, size, weights) : grow(small, size, weights));
 log(best ? `carrying on from the best network, round ${state.champion!.gen}` : "starting from the site's champion, grown");
 
 let unsaved = false;
 let lastSave = Date.now();
 /** Why the last save failed. The best network stays in memory, and an hour later it tries again. */
 let saveError: string | null = null;
+/** A thread that failed stops the program, after a save. */
+let failed: Error | null = null;
+// Seeds that depend on the moves so far, so a restart doesn't replay the same games.
+const crew = new Crew("n6x8s2", weights, Array.from({ length: threads }, (_, i) => mixSeed(state.learnerSeed, state.totals.moves, i)), (e) => {
+  failed ??= e;
+  stopping = true;
+});
+crew.onPlayed = (p) => run.addPlayed(p);
 let mode: "testing the start" | "training" | "testing" | "cooling down" | "paused" | "saving" = "training";
-/** The starting network's own test, on the very first run. */
-let startTest: Evaluator | null = null;
 let speed = 0;
+/** Playing the test games, also while that waits. */
+let inTest = false;
 let markAt = Date.now();
 let markMoves = run.learner.totalMoves;
 let lastStatus = 0;
@@ -174,8 +188,8 @@ function status(force = false): void {
   const s = run.state;
   const waiting = mode === "paused" || mode === "cooling down";
   replace(statusFile, JSON.stringify({
-    at: now, startedAt, mode, temp: temperature(), maxTemp, gen: s.gen,
-    progress: startTest ? startTest.results.length / testGames : run.progress(), movesPerSec: waiting ? 0 : speed,
+    at: now, startedAt, mode, temp: temperature(), maxTemp, gen: s.gen, threads,
+    progress: inTest ? crew.tested / testGames : run.progress(), movesPerSec: waiting ? 0 : speed,
     moves: run.learner.totalMoves, games: run.learner.totalGames, alpha: s.alpha,
     recentAvg: run.state.train.games ? Math.round(run.state.train.avg) : null,
     start: tests[0] ?? null, best: champ, last: tests.at(-1) ?? null, testGames, unsaved, lastSave, saveError,
@@ -238,54 +252,73 @@ async function hold(name: "paused" | "cooling down", reason: () => boolean): Pro
 }
 const hot = () => (temperature() ?? 0) >= (mode === "cooling down" ? maxTemp - 8 : maxTemp);
 
-/** Between slices of work: report, let signals in, and do what was asked. */
-async function between(): Promise<void> {
-  status();
-  await new Promise<void>((r) => setImmediate(r));
-  saveIfAsked();
-  await hold("cooling down", hot);
-  await hold("paused", () => existsSync(pauseFile));
+/** Keep the threads at it until `done`, meanwhile reporting and doing what is asked. They stand still afterwards. */
+async function keepAt(name: "testing the start" | "testing" | "training", start: () => void, done: () => boolean): Promise<void> {
+  mode = name;
+  inTest = name !== "training";
+  markAt = Date.now();
+  markMoves = run.learner.totalMoves;
+  while (!stopping && !done()) {
+    if (hot() || existsSync(pauseFile)) {
+      await crew.halt();
+      await hold("cooling down", hot);
+      await hold("paused", () => existsSync(pauseFile));
+      continue;
+    }
+    if (!crew.working) start();
+    await sleep(50);
+    status();
+    saveIfAsked();
+    if (tests.length && Date.now() - lastSave >= SAVE_EVERY) save();
+  }
+  if (failed) return; // that thread will never report back
+  await crew.halt();
+}
+
+/** The scores of the test games, or null if the program is stopping. */
+async function playTest(name: "testing the start" | "testing"): Promise<GameResult[] | null> {
+  const seeds = evalSeeds(state.config);
+  await keepAt(name, () => crew.test(seeds), () => crew.tested >= seeds.length);
+  if (stopping) return null;
+  const results = crew.takeResults();
+  crew.tested = 0;
+  inTest = false;
+  return results;
 }
 
 replace(historyFile, JSON.stringify(tests));
 if (!tests.length) {
-  mode = "testing the start";
-  const ev = (startTest = new Evaluator(run.net, evalSeeds(state.config)));
-  while (!ev.done && !stopping) {
-    ev.step(60_000);
-    await between();
-  }
-  if (ev.done) {
-    const r = summarize(ev.results);
-    addTest({ gen: 0, at: Date.now(), moves: 0, alpha: state.alpha, avg: r.avg, err: standardError(ev.results, r.avg), site: siteAvg(ev.results), reach: r.reach, best: true });
+  const results = await playTest("testing the start");
+  if (results) {
+    const r = summarize(results);
+    addTest({ gen: 0, at: Date.now(), moves: 0, alpha: state.alpha, avg: r.avg, err: standardError(results, r.avg), site: siteAvg(results), reach: r.reach, best: true });
     state.champion = { gen: 0, avg: r.avg };
     state.lastEvalMoves = r.avgMoves;
     log(`the start averages ${points(r.avg)} (${points(tests[0].site)} on the site's test games)`);
     save();
   }
-  startTest = null;
 }
 
 while (!stopping) {
-  const ev = run.evaluator;
-  mode = ev ? "testing" : "training";
-  const { event } = run.step(60_000);
-  if (event === "generation") {
-    const rec = run.finished!;
-    addTest({ gen: rec.gen, at: rec.endedAt, moves: rec.totalMoves, alpha: rec.alpha, avg: rec.eval.avg, err: standardError(ev!.results, rec.eval.avg), site: siteAvg(ev!.results), reach: rec.eval.reach, best: rec.champion });
-    log(`round ${rec.gen}: ${points(rec.eval.avg)}${rec.champion ? ", the new best" : `, best is still ${points(run.state.champion!.avg)}`} (learning rate ${rec.alpha})`);
-    if (rec.champion) {
-      const t = Date.now();
-      best = await packGrown(run.net.w, small);
-      unsaved = true;
-      log(`packed to ${Math.round(best.reduce((a, p) => a + p.length, 0) / 1e6)} MB in ${((Date.now() - t) / 1000).toFixed(1)} s`);
-    }
-    run.beginNextGeneration();
-    markAt = Date.now();
-    markMoves = run.learner.totalMoves;
+  await keepAt("training", () => crew.train(run.state.alpha), () => run.progress() >= 1);
+  if (stopping) break;
+  const results = await playTest("testing");
+  if (!results) break;
+  const rec = run.finishTest(results);
+  addTest({ gen: rec.gen, at: rec.endedAt, moves: rec.totalMoves, alpha: rec.alpha, avg: rec.eval.avg, err: standardError(results, rec.eval.avg), site: siteAvg(results), reach: rec.eval.reach, best: rec.champion });
+  log(`round ${rec.gen}: ${points(rec.eval.avg)}${rec.champion ? ", the new best" : `, best is still ${points(run.state.champion!.avg)}`} (learning rate ${rec.alpha})`);
+  if (rec.champion) {
+    const t = Date.now();
+    best = await packGrown(run.net.w, small);
+    unsaved = true;
+    log(`packed to ${Math.round(best.reduce((a, p) => a + p.length, 0) / 1e6)} MB in ${((Date.now() - t) / 1000).toFixed(1)} s`);
   }
-  if (Date.now() - lastSave >= SAVE_EVERY) save();
-  await between();
+  run.beginNextGeneration();
 }
 if (tests.length) save();
+if (failed) {
+  log(`a thread failed: ${(failed as Error).stack ?? failed}`);
+  process.exit(1);
+}
+await crew.close();
 log("stopped");
