@@ -4,7 +4,7 @@
  * file, old or new.
  */
 import { createHash } from "node:crypto";
-import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
+import { closeSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
 
 const MAGIC = "2048PRT1";
@@ -26,6 +26,9 @@ export function writeParts(path: string, header: unknown, parts: Uint8Array[]): 
     }
     writeAll(fd, hash.digest());
     fsyncSync(fd);
+  } catch (e) {
+    rmSync(`${path}.new`, { force: true }); // half a file on a full card helps nobody
+    throw e;
   } finally {
     closeSync(fd);
   }

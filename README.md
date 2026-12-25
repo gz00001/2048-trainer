@@ -33,6 +33,7 @@ npm run build:viewer # desktop progress window: viewer\bin\2048 Trainer.exe
 - **Rounds** work like the trainer's, with 2,000 test games instead of 128. The gains left are small, and 128 games can't tell them from luck.
 - **Saving.** Training stays in memory. The best network goes to `DIR` once a day and when the program is stopped (SIGTERM), only if it is new, and holds only what changed since the start. A restart carries on from it.
 - **Heat.** It pauses at 70 C (`--max-temp`) and carries on 8 degrees lower.
+- **Watching and controlling it.** The folder of `--status` also gets `history.json`, every test so far. An empty file named `pause` there makes it wait, with everything kept in memory, until the file is removed. One named `save` makes it save the best network now.
 
 The site doesn't use it yet. The plan for that is in `docs/superpowers/specs/2026-12-14-big-network-design.md`.
 

@@ -19,9 +19,16 @@
  * Everything runs in memory. The best network is written to --dir at most once
  * a day, and when the program is stopped (SIGTERM), and only if it is new.
  * A restart carries on from that best network.
+ *
+ * For a window or a script that watches it, the folder of --status also holds
+ * history.json (every test so far, rewritten after each one), and an empty file
+ * put there asks for something:
+ *
+ *   pause   wait, keeping everything in memory, until the file is removed
+ *   save    write the best network to --dir now (the program removes the file)
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { CHUNK_FLOATS, decodeChunk } from "../src/core/codec.ts";
 import { NETS, netSize, type NetSpec } from "../src/core/ntuple.ts";
 import { DEFAULT_CONFIG, TrainingRun, evalSeeds, type RunState } from "../src/core/run.ts";
@@ -32,6 +39,8 @@ import { readParts, writeParts } from "./parts.ts";
 const SITE = "https://2048bot.pages.dev";
 const SITE_GAMES = 128;
 const SAVE_EVERY = 24 * 3600_000;
+/** Tests kept in the saved files: about four months of them. */
+const KEEP_TESTS = 5000;
 
 const args = new Map<string, string>();
 for (let i = 2; i < process.argv.length; i += 2) args.set(process.argv[i].replace(/^--/, ""), process.argv[i + 1]);
@@ -49,6 +58,9 @@ mkdirSync(dir, { recursive: true });
 const baseFile = join(dir, "start.bin");
 const bestFile = join(dir, "best.bin");
 const stateFile = join(dir, "state.json");
+const historyFile = join(dirname(statusFile), "history.json");
+const pauseFile = join(dirname(statusFile), "pause");
+const saveFile = join(dirname(statusFile), "save");
 
 /** One finished generation, or the starting network (gen 0). */
 interface Test {
@@ -57,6 +69,8 @@ interface Test {
   moves: number;
   alpha: number;
   avg: number;
+  /** Standard error of avg: how far luck typically moves it. Missing in the first saved tests. */
+  err?: number;
   /** Average over the site's own 128 test games. */
   site: number;
   /** Share of test games that reached each tile. */
@@ -71,6 +85,7 @@ interface Saved {
 let stopping = false;
 for (const s of ["SIGTERM", "SIGINT"] as const) process.on(s, () => (stopping = true));
 const log = (m: string) => console.log(m);
+const points = (n: number) => Math.round(n).toLocaleString("en-US");
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 function replace(path: string, text: string): void {
@@ -109,6 +124,10 @@ async function startingWeights(): Promise<Float32Array> {
 }
 
 const siteAvg = (scores: GameResult[]) => summarize(scores.slice(0, SITE_GAMES)).avg;
+function standardError(scores: GameResult[], avg: number): number {
+  const n = scores.length;
+  return Math.sqrt(scores.reduce((a, r) => a + (r.score - avg) ** 2, 0) / Math.max(1, n - 1) / n);
+}
 
 const startedAt = Date.now();
 const small = await startingWeights();
@@ -128,11 +147,15 @@ const state: RunState = saved?.run ?? {
 };
 const tests: Test[] = saved?.tests ?? [];
 const run = new TrainingRun(state, best ? unpackGrown(best, small, size) : grow(small, size));
-log(best ? `carrying on from the best network, generation ${state.champion!.gen}` : "starting from the site's champion, grown");
+log(best ? `carrying on from the best network, round ${state.champion!.gen}` : "starting from the site's champion, grown");
 
 let unsaved = false;
 let lastSave = Date.now();
-let mode: "testing the start" | "training" | "testing" | "cooling down" | "saving" = "training";
+/** Why the last save failed. The best network stays in memory, and an hour later it tries again. */
+let saveError: string | null = null;
+let mode: "testing the start" | "training" | "testing" | "cooling down" | "paused" | "saving" = "training";
+/** The starting network's own test, on the very first run. */
+let startTest: Evaluator | null = null;
 let speed = 0;
 let markAt = Date.now();
 let markMoves = run.learner.totalMoves;
@@ -149,12 +172,19 @@ function status(force = false): void {
   }
   const champ = tests.filter((t) => t.best).at(-1) ?? null;
   const s = run.state;
+  const waiting = mode === "paused" || mode === "cooling down";
   replace(statusFile, JSON.stringify({
-    at: now, startedAt, mode, temp: temperature(), gen: s.gen, progress: run.progress(), movesPerSec: speed,
+    at: now, startedAt, mode, temp: temperature(), maxTemp, gen: s.gen,
+    progress: startTest ? startTest.results.length / testGames : run.progress(), movesPerSec: waiting ? 0 : speed,
     moves: run.learner.totalMoves, games: run.learner.totalGames, alpha: s.alpha,
     recentAvg: run.state.train.games ? Math.round(run.state.train.avg) : null,
-    start: tests[0] ?? null, best: champ, last: tests.at(-1) ?? null, unsaved, lastSave,
+    start: tests[0] ?? null, best: champ, last: tests.at(-1) ?? null, testGames, unsaved, lastSave, saveError,
   }));
+}
+
+function addTest(t: Test): void {
+  tests.push(t);
+  replace(historyFile, JSON.stringify(tests));
 }
 
 function save(): void {
@@ -164,48 +194,76 @@ function save(): void {
   const t = Date.now();
   // The weights carry on from the best network, so a restart begins a new generation there.
   const s: RunState = { ...run.state, genStartMoves: run.learner.totalMoves, train: { games: 0, avg: 0, best: 0, tiles: {} } };
-  const out: Saved = { run: s, tests: tests.slice(0, 1).concat(tests.slice(1).slice(-500)) };
-  if (unsaved && best) {
-    writeParts(bestFile, out, best);
-    log(`saved the best network: ${Math.round(best.reduce((a, p) => a + p.length, 0) / 1e6)} MB in ${((Date.now() - t) / 1000).toFixed(1)} s`);
+  const out: Saved = { run: s, tests: tests.slice(0, 1).concat(tests.slice(1).slice(-KEEP_TESTS)) };
+  try {
+    if (unsaved && best) {
+      writeParts(bestFile, out, best);
+      log(`saved the best network: ${Math.round(best.reduce((a, p) => a + p.length, 0) / 1e6)} MB in ${((Date.now() - t) / 1000).toFixed(1)} s`);
+    }
+    replace(stateFile, JSON.stringify(out));
+    unsaved = false;
+    lastSave = Date.now();
+    saveError = null;
+  } catch (e) {
+    saveError = (e as Error).message;
+    lastSave = Date.now() - SAVE_EVERY + 3600_000;
+    log(`could not save: ${saveError}`);
   }
-  replace(stateFile, JSON.stringify(out));
-  unsaved = false;
-  lastSave = Date.now();
   mode = before;
+  status(true);
 }
 
-/** Between slices of work: report, let signals in, and wait out heat. */
-async function pause(): Promise<void> {
+function saveIfAsked(): void {
+  if (!existsSync(saveFile)) return;
+  rmSync(saveFile, { force: true });
+  if (tests.length) save();
+}
+
+/** Wait for as long as `reason` holds, still reporting, saving on request and ready to stop. */
+async function hold(name: "paused" | "cooling down", reason: () => boolean): Promise<void> {
+  if (stopping || !reason()) return;
+  const before = mode;
+  mode = name;
+  log(name === "paused" ? "paused" : `too hot (${temperature()?.toFixed(0)} C), waiting`);
+  while (!stopping && reason()) {
+    saveIfAsked();
+    status();
+    await sleep(1000);
+  }
+  mode = before;
+  if (!stopping) log("carrying on");
+  // The wait doesn't count towards the speed.
+  markAt = Date.now();
+  markMoves = run.learner.totalMoves;
+}
+const hot = () => (temperature() ?? 0) >= (mode === "cooling down" ? maxTemp - 8 : maxTemp);
+
+/** Between slices of work: report, let signals in, and do what was asked. */
+async function between(): Promise<void> {
   status();
   await new Promise<void>((r) => setImmediate(r));
-  const t = temperature();
-  if (t === null || t < maxTemp || stopping) return;
-  const before = mode;
-  mode = "cooling down";
-  log(`paused at ${t.toFixed(0)} C`);
-  while (!stopping && (temperature() ?? 0) > maxTemp - 8) {
-    status(true);
-    await sleep(2000);
-  }
-  mode = before;
+  saveIfAsked();
+  await hold("cooling down", hot);
+  await hold("paused", () => existsSync(pauseFile));
 }
 
+replace(historyFile, JSON.stringify(tests));
 if (!tests.length) {
   mode = "testing the start";
-  const ev = new Evaluator(run.net, evalSeeds(state.config));
+  const ev = (startTest = new Evaluator(run.net, evalSeeds(state.config)));
   while (!ev.done && !stopping) {
     ev.step(60_000);
-    await pause();
+    await between();
   }
   if (ev.done) {
     const r = summarize(ev.results);
-    tests.push({ gen: 0, at: Date.now(), moves: 0, alpha: state.alpha, avg: r.avg, site: siteAvg(ev.results), reach: r.reach, best: true });
+    addTest({ gen: 0, at: Date.now(), moves: 0, alpha: state.alpha, avg: r.avg, err: standardError(ev.results, r.avg), site: siteAvg(ev.results), reach: r.reach, best: true });
     state.champion = { gen: 0, avg: r.avg };
     state.lastEvalMoves = r.avgMoves;
-    log(`the start averages ${Math.round(r.avg)} (${tests[0].site} on the site's test games)`);
+    log(`the start averages ${points(r.avg)} (${points(tests[0].site)} on the site's test games)`);
     save();
   }
+  startTest = null;
 }
 
 while (!stopping) {
@@ -214,8 +272,8 @@ while (!stopping) {
   const { event } = run.step(60_000);
   if (event === "generation") {
     const rec = run.finished!;
-    tests.push({ gen: rec.gen, at: rec.endedAt, moves: rec.totalMoves, alpha: rec.alpha, avg: rec.eval.avg, site: siteAvg(ev!.results), reach: rec.eval.reach, best: rec.champion });
-    log(`generation ${rec.gen}: ${Math.round(rec.eval.avg)}${rec.champion ? ", the new best" : ""} (best ${Math.round(run.state.champion!.avg)}, rate ${rec.alpha})`);
+    addTest({ gen: rec.gen, at: rec.endedAt, moves: rec.totalMoves, alpha: rec.alpha, avg: rec.eval.avg, err: standardError(ev!.results, rec.eval.avg), site: siteAvg(ev!.results), reach: rec.eval.reach, best: rec.champion });
+    log(`round ${rec.gen}: ${points(rec.eval.avg)}${rec.champion ? ", the new best" : `, best is still ${points(run.state.champion!.avg)}`} (learning rate ${rec.alpha})`);
     if (rec.champion) {
       const t = Date.now();
       best = await packGrown(run.net.w, small);
@@ -227,7 +285,7 @@ while (!stopping) {
     markMoves = run.learner.totalMoves;
   }
   if (Date.now() - lastSave >= SAVE_EVERY) save();
-  await pause();
+  await between();
 }
 if (tests.length) save();
 log("stopped");
