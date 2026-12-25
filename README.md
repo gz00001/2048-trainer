@@ -27,7 +27,7 @@ npm run build:viewer # desktop progress window: viewer\bin\2048 Trainer.exe
 
 ## The big network
 
-`npm run train:big -- --dir DIR --status FILE` trains a bigger network on one core of a small computer, such as a Raspberry Pi 5. It needs about 2 GB of memory and Node 22.15 or newer.
+`npm run train:big -- --dir DIR --status FILE` trains a bigger network on a small computer, such as a Raspberry Pi 5. Add `--threads 2` to use two processor cores (on a Pi 5, two train 1.97 times and three 2.86 times as fast as one). It needs about 2 GB of memory and Node 22.15 or newer.
 
 - **The network** (`n6x8s2`) is the site's network with one more cell on every pattern: 1.07 GB of weights, far more than a Worker can hold. It starts as an exact copy of the site champion's play.
 - **Rounds** work like the trainer's, with 2,000 test games instead of 128. The gains left are small, and 128 games can't tell them from luck.
