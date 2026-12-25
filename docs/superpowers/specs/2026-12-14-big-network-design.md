@@ -2,6 +2,11 @@
 
 Date: 2026-12-14. Approved by the owner in conversation (option 2).
 
+**Changed 2026-12-24:** the big network is trained by `scripts/train-big.ts` on
+the owner's Raspberry Pi instead of on the admin page, and tested on 2,000
+games. The network and its exact start are built as described below. The admin
+page, storage and site parts are not built.
+
 ## Why
 
 The live network (n5x8s2: 8 five-cell patterns, 2 stages, 67 MB) has levelled

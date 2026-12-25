@@ -25,6 +25,17 @@ node scripts/status.mjs                      # live trainer summary
 npm run build:viewer # desktop progress window: viewer\bin\2048 Trainer.exe
 ```
 
+## The big network
+
+`npm run train:big -- --dir DIR --status FILE` trains a bigger network on one core of a small computer, such as a Raspberry Pi 5. It needs about 2 GB of memory and Node 22.15 or newer.
+
+- **The network** (`n6x8s2`) is the site's network with one more cell on every pattern: 1.07 GB of weights, far more than a Worker can hold. It starts as an exact copy of the site champion's play.
+- **Rounds** work like the trainer's, with 2,000 test games instead of 128. The gains left are small, and 128 games can't tell them from luck.
+- **Saving.** Training stays in memory. The best network goes to `DIR` once a day and when the program is stopped (SIGTERM), only if it is new, and holds only what changed since the start. A restart carries on from it.
+- **Heat.** It pauses at 70 C (`--max-temp`) and carries on 8 degrees lower.
+
+The site doesn't use it yet. The plan for that is in `docs/superpowers/specs/2026-12-14-big-network-design.md`.
+
 ## Desktop viewer
 
 `viewer/Viewer.cs` is a small Windows app that polls the live trainer every 20 seconds
