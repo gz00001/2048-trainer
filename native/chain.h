@@ -270,7 +270,7 @@ static inline bool write_road(const road_t *R, const char *path)
         size_t n = road_block(R, block);
         u32 any = 0;
         for (size_t i = 0; i < n; i++)
-            any |= c[i].a;
+            any |= c[i].r != 0; /* a weight that is only what it started as doesn't count */
         if (any)
             ok = fwrite(&block, sizeof block, 1, f) == 1 && fwrite(c, sizeof *c, n, f) == n;
     }

@@ -11,13 +11,15 @@
  * --starts   boards of real games, one a line as bot.c writes them (--keep-at)
  * --from     games start with this many tiles of the chain in place
  * --minutes  how long to train. It reports every --every seconds (default 60) and saves to NET at the end, and after
- *            every --save minutes (default 30)
+ *            every --save minutes (default 30). A SIGTERM ends it early, and it saves then too
  * --test     no training: this many games for each length of the chain, looking --look tiles ahead (default 0)
  * --threads  default 4
  *
- * --teacher  a network of train.c. A new network knows nothing and would never get anywhere, so this one plays the
- *            first --lessons million moves (default 10) of every stage, and the new one watches and learns from them
- * --head-start  how many million moves the later stages are ahead of the earlier ones (default 15)
+ * --teacher  a network of train.c. A new network starts from what this one knows, turned from points into chances: they
+ *            have the same patterns. Without it, it starts from nothing, which only works for a small goal
+ * --trust    how much of the teacher's practice counts (default 0.03). A weight that has seen a lot takes a lot to change;
+ *            at 0 the new network soon forgets what it started with
+ * --head-start  how many million moves a stage makes before the one in front of it starts (default 5)
  *
  * The report says for each stage in how many of its practice games the chain got longer, and what their ends were
  * worth on average: the chance to get from there to the goal.
@@ -27,6 +29,7 @@
 #include "ends.h"
 #include "net.h"
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <time.h>
 #include <unistd.h>
@@ -38,11 +41,11 @@ static road_t road, *const R = &road;
 static int threads = 4, from = 5, look, every = 60;
 static float alpha = 1, lambda = 0.5;
 static u64 *pool[CHAINS], *pool_real[CHAINS]; /* the same boards with their real tiles, for the teacher */
-static bool teaching;
 static _Atomic u32 pooled[CHAINS];
 static int held; /* boards of --starts kept apart for the tests */
 static u64 *tests_at;
-static atomic_bool stopping;
+static atomic_bool stopping, ending;
+static void end_now(int signal) { ending = signal; }
 
 /* since the last report, for every length of the chain: games that started or got there, and those that went on */
 static _Atomic long done_from[CHAINS], started[CHAINS], moves_made;
@@ -58,6 +61,12 @@ static void add_to_pool(int w, u64 b, u64 real, u64 *rng)
     u32 n = atomic_fetch_add(&pooled[w], 1), at = n < POOL ? n : next_random64(rng) % POOL;
     pool[w][at] = b;
     pool_real[w][at] = real;
+}
+
+static void on_all(void *(*work)(void *), pthread_t *t)
+{
+    for (intptr_t i = 0; i < threads; i++)
+        pthread_create(&t[i], NULL, work, (void *)(i + 1));
 }
 
 /* The teacher's move. It knows boards best that have an 8192, so it gets to see the largest tiles halved, down to the
@@ -129,10 +138,10 @@ static void learn(const u64 *boards, int walls, int n, float target, u64 *seed)
 
 /* Every practice game is one stage: from a board where the chain just got longer to where it does so again. The last
  * stage starts to practise first, and each one `head_start` million moves after the one behind it, because what it can
- * learn is what the boards it leaves behind are worth. At first the teacher plays: a stage that knows nothing would
- * never get to its end. */
+ * learn is what the boards it leaves behind are worth. */
+static int front; /* the earliest stage that practises */
 static int most_five = 9; /* the highest T with a table for five in place: they take the most memory */
-static double head_start = 15, lessons = 10;
+static double head_start = 5, trust = 0.03;
 static float share[CHAINS]; /* of the moves: more for the stages with more to learn */
 static _Atomic long stage_moves[CHAINS];
 static _Atomic long worth[CHAINS]; /* what the ends of its games were worth, added up, in billionths */
@@ -160,79 +169,245 @@ static void set_scales(void)
     }
 }
 
+/* What the board after a move is worth whose chain has just got longer: by the network, or by the tables if that is more.
+ * Practice games of its stage can start there. */
+static float worth_of(int w, u64 next, int length, float left, u64 b, u64 real, u64 *rng)
+{
+    u32 ix[LOOKUPS];
+    float exact = known(R, next, length), v;
+    chain_look_up(R, next, length, ix);
+    v = as_chance(R, chain_sum(R, ix), length);
+    add_to_pool(length, b, real, rng);
+    if (exact > v) {
+        v = exact;
+        atomic_fetch_add_explicit(&to_table[w], 1, memory_order_relaxed);
+    }
+    v *= left;
+    atomic_fetch_add_explicit(&parts[w][(int)(sqrtf(v) * PARTS)], 1, memory_order_relaxed);
+    return v;
+}
+
+/* One game of a stage. The boards after each move go to boards[], how many there are to *n. Returns what its end was
+ * worth. */
+static float play_stage(int w, bool by_teacher, u64 *boards, int *n, u64 *rng)
+{
+    const u32 have = next_random64(rng) % (pooled[w] < POOL ? pooled[w] : POOL);
+    u64 b = pool[w][have], real = pool_real[w][have];
+    float end = 0;
+    for (*n = 0; *n < LONGEST;) {
+        u64 next = 0, after[4];
+        int nw = DONE, d;
+        float left = 1;
+        if (by_teacher) {
+            u64 real_after = real;
+            if ((d = teacher_choose(real, &real_after)) >= 0) {
+                chain_moves(R, b, w, after);
+                next = after[d];
+                nw = settle(R, b, &next, w, &left);
+                real = real_after;
+            }
+        } else if ((d = chain_choose(R, b, w, &next, &nw, &left)) >= 0) {
+            int reward[4];
+            all_moves(real, after, reward);
+            real = after[d];
+        }
+        if (d < 0)
+            break;
+        if (nw != DONE) {
+            b = spawn_fast(next, rng);
+            real |= b ^ next;
+        }
+        if (nw != w) {
+            end = nw == DONE ? left : worth_of(w, next, nw, left, b, real, rng);
+            atomic_fetch_add_explicit(&done_from[w], 1, memory_order_relaxed);
+            break;
+        }
+        boards[(*n)++] = next;
+    }
+    atomic_fetch_add_explicit(&started[w], 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&moves_made, *n, memory_order_relaxed);
+    atomic_fetch_add_explicit(&worth[w], (long)(end * 1e9f), memory_order_relaxed);
+    return end;
+}
+
 static void *practise(void *arg)
 {
     u64 rng = (u64)(intptr_t)arg * 0x9E3779B97F4A7C15ULL ^ (u64)(now() * 1e6), *boards = malloc(LONGEST * sizeof *boards);
     while (!atomic_load_explicit(&stopping, memory_order_relaxed)) {
-        int first = longest(R), n = 0;
-        while (first > from && (stage_moves[first] >= head_start * 1e6 || !pooled[first]))
-            first--;
         /* of two stages the one that is further behind: a game of an early stage takes a hundred times as long */
-        int w = first + next_random64(&rng) % (longest(R) - first + 1), other = first + next_random64(&rng) % (longest(R) - first + 1);
+        int n, w = front + next_random64(&rng) % (longest(R) - front + 1), other = front + next_random64(&rng) % (longest(R) - front + 1);
         if (stage_moves[other] * share[w] < stage_moves[w] * share[other])
             w = other;
-        u32 have = pooled[w] < POOL ? pooled[w] : POOL;
-        if (!have) {
+        if (!pooled[w]) {
             stage_moves[w] += 1000;
             continue;
         }
-        have = next_random64(&rng) % have;
-        u64 b = pool[w][have], real = pool_real[w][have];
-        const bool teacher = teaching && stage_moves[w] < lessons * 1e6;
-        float end = 0;
-        while (n < LONGEST) {
-            u64 next = 0, after[4];
-            int nw = DONE, d;
-            float left = 1;
-            if (teacher) {
-                u64 real_after = real;
-                d = teacher_choose(real, &real_after);
-                if (d >= 0) {
-                    chain_moves(R, b, w, after);
-                    next = after[d];
-                    nw = settle(R, b, &next, w, &left);
-                    real = real_after;
-                }
-            } else if ((d = chain_choose(R, b, w, &next, &nw, &left)) >= 0) {
-                int reward[4];
-                all_moves(real, after, reward);
-                real = after[d];
-            }
-            if (d < 0)
-                break;
-            if (nw == DONE) {
-                end = left;
-                atomic_fetch_add_explicit(&done_from[w], 1, memory_order_relaxed);
-                break;
-            }
-            b = spawn_fast(next, &rng);
-            real |= b ^ next;
-            if (nw > w) {
-                u32 ix[LOOKUPS];
-                float exact = known(R, next, nw);
-                chain_look_up(R, next, nw, ix);
-                end = as_chance(R, chain_sum(R, ix), nw);
-                add_to_pool(nw, b, real, &rng);
-                if (exact > end) {
-                    end = exact;
-                    atomic_fetch_add_explicit(&to_table[w], 1, memory_order_relaxed);
-                }
-                end *= left;
-                /* as a part of the scale the stage behind it has, or of 1 for a table's chance */
-                atomic_fetch_add_explicit(&parts[w][(int)(sqrtf(end) * PARTS)], 1, memory_order_relaxed);
-                atomic_fetch_add_explicit(&done_from[w], 1, memory_order_relaxed);
-                break;
-            }
-            boards[n++] = next;
-        }
+        float end = play_stage(w, false, boards, &n, &rng);
+        /* as a part of the scale the stage behind it has, or of 1 for a table's chance */
         learn(boards, w, n, end < R->scale[w] ? end / R->scale[w] : 1, &rng);
-        atomic_fetch_add_explicit(&started[w], 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&stage_moves[w], n, memory_order_relaxed);
-        atomic_fetch_add_explicit(&moves_made, n, memory_order_relaxed);
-        atomic_fetch_add_explicit(&worth[w], (long)(end * 1e9f), memory_order_relaxed);
     }
     free(boards);
     return NULL;
+}
+
+/* ---- starting from the teacher ----
+ * Both networks look up the same patterns. The teacher's weights, together with the points that the tiles on the board
+ * are already worth, add up to the points it expects for the whole game. That says how good a board is too, and its
+ * best move is the one the teacher makes. So the new network gets those weights, for the board as the teacher would see
+ * it, and games of the teacher show which chance goes with how many points: x = slope * points + start. */
+static int stage; /* that starts */
+static atomic_uint next_block;
+#define BLOCK_OF 65536
+
+/* what the teacher sees instead of the tiles of a pattern: the chain from an 8192 down, and the small ones below it */
+static void as_teacher_sees(int w, const int *digit, int cells_, int *tile, u64 *rng)
+{
+    const int base = R->sets[w].base, codes = w < 3 ? w : 3, small = base - codes, last = 14 - w;
+    u32 there = 0, used = 0;
+    for (int i = 0; i < cells_; i++)
+        if (digit[i] < small)
+            there |= 1u << digit[i];
+    int as[16] = {0}, most = last - 1;
+    for (int v = small - 1; v; v--)
+        if (there >> v & 1) {
+            as[v] = v < most ? v : most > 1 ? most : 1;
+            most = as[v] - 1;
+        }
+    for (int i = 0; i < cells_; i++) {
+        const int code = 16 - base + digit[i];
+        if (digit[i] < small)
+            tile[i] = as[digit[i]];
+        else if (code < 15)
+            tile[i] = code == 13 ? last : w == 2 ? 12 : last + 1;
+        else if (w < 4)
+            tile[i] = 13;
+        else { /* any of the larger ones, but each only once */
+            int left = w - 2 - __builtin_popcount(used), pick = left > 0 ? next_random64(rng) % left : 0, v = 13;
+            for (; left > 0 && (used >> v & 1 || pick--); v--)
+                ;
+            used |= 1u << v;
+            tile[i] = v;
+        }
+    }
+}
+/* one of the teacher's weights, from its tables for an 8192, and *seen: the errors it has seen, in points */
+static float teacher_weight(int pattern, const int *tile, bool large, float *seen)
+{
+    const set_t *S = &sets[set_of[2]];
+    u32 at = 0;
+    for (int i = 0; i < (large ? 6 : 4); i++)
+        at = large ? at * S->base + tile[i] : at | (u32)tile[i] << 4 * i;
+    at += large ? S->at + pattern * S->tab : S->small + ((u32)pattern << 16);
+    const u32 bits = (u32)cells[at].a << 16;
+    memcpy(seen, &bits, 4);
+    return cells[at].w != 0 ? cells[at].w : inherited(at);
+}
+static void *start_weights(void *arg)
+{
+    const chain_set_t *S = &R->sets[stage];
+    const u32 end = S->at + S->tab * LARGE + S->small_tab * SMALL;
+    const int picks = stage < 4 ? 1 : 3;
+    u64 rng = 12345 + (intptr_t)arg;
+    for (u32 from_; (from_ = S->at + atomic_fetch_add(&next_block, 1) * BLOCK_OF) < end;)
+        for (u32 i = from_; i < end && i < from_ + BLOCK_OF; i++) {
+            const bool large = i < S->small;
+            const int n = large ? 6 : 4, pattern = large ? (i - S->at) / S->tab : (i - S->small) / S->small_tab;
+            int digit[6], tile[6];
+            float sum = 0, seen = 0;
+            for (u32 k = n, x = large ? (i - S->at) % S->tab : (i - S->small) % S->small_tab; k--; x /= S->base)
+                digit[k] = x % S->base;
+            for (int k = 0; k < picks; k++) {
+                as_teacher_sees(stage, digit, n, tile, &rng);
+                float some;
+                sum += teacher_weight(pattern, tile, large, &some) / picks;
+                seen += some / picks;
+            }
+            if (!large && pattern < 2) /* these two cover every cell four times */
+                for (int k = 0; k < 4; k++)
+                    if (digit[k] && digit[k] < (int)S->base - (stage < 3 ? stage : 3))
+                        sum += (digit[k] - 1) * (float)(1 << digit[k]) / 4;
+            u32 bits;
+            memcpy(&bits, &seen, 4);
+            R->cells[i] = (cell_t){.w = sum, .a = bits >> 16};
+        }
+    return arg;
+}
+#define SAMPLES (1 << 20)
+static struct { float points, chance; } *samples;
+static atomic_int nsamples;
+static _Atomic long lesson_moves;
+static void *watch_teacher(void *arg)
+{
+    u64 rng = (u64)(intptr_t)arg * 0xD6E8FEB86659FD93ULL ^ stage, *boards = malloc(LONGEST * sizeof *boards);
+    while (lesson_moves < 8000000 && nsamples < SAMPLES) {
+        int n;
+        float end = play_stage(stage, true, boards, &n, &rng);
+        atomic_fetch_add(&lesson_moves, n + 1);
+        for (int t = next_random64(&rng) % 16; t < n; t += 1 + next_random64(&rng) % 31) {
+            u32 ix[LOOKUPS];
+            chain_look_up(R, boards[t], stage, ix);
+            int k = atomic_fetch_add(&nsamples, 1);
+            if (k < SAMPLES)
+                samples[k].points = chain_sum(R, ix), samples[k].chance = end;
+        }
+    }
+    free(boards);
+    return arg;
+}
+static double slope, offset;
+static void *points_to_chances(void *arg)
+{
+    const chain_set_t *S = &R->sets[stage];
+    const u32 end = S->at + S->tab * LARGE + S->small_tab * SMALL;
+    for (u32 from_; (from_ = S->at + atomic_fetch_add(&next_block, 1) * BLOCK_OF) < end;)
+        for (u32 i = from_; i < end && i < from_ + BLOCK_OF; i++) {
+            u32 bits = (u32)R->cells[i].a << 16;
+            float seen;
+            memcpy(&seen, &bits, 4);
+            seen = 0.1f + seen * slope * trust;
+            memcpy(&bits, &seen, 4);
+            R->cells[i] = (cell_t){.w = R->cells[i].w * slope + offset / LOOKUPS, .a = bits >> 16};
+        }
+    return arg;
+}
+static void start_stage(int w, pthread_t *t)
+{
+    void *(*const steps[])(void *) = {start_weights, watch_teacher, points_to_chances};
+    double t0 = now();
+    stage = w;
+    nsamples = lesson_moves = 0;
+    for (int i = 0; i < 3; i++) {
+        if (i == 2) { /* the chance that goes with so many points: a logistic curve through the samples */
+            int n = nsamples < SAMPLES ? nsamples : SAMPLES;
+            double mean = 0, spread = 0, a = 1, c = 0;
+            set_scales();
+            for (int k = 0; k < n; k++)
+                mean += samples[k].points / n;
+            for (int k = 0; k < n; k++)
+                spread += (samples[k].points - mean) * (samples[k].points - mean) / n;
+            spread = sqrt(spread) + 1e-6;
+            for (int step = 0; step < 30; step++) {
+                double ga = -1e-3 * a, gc = 0, aa = 1e-3, ac = 0, cc = 1e-3;
+                for (int k = 0; k < n; k++) {
+                    double z = (samples[k].points - mean) / spread, y = fmin(1, samples[k].chance / R->scale[w]), p = 1 / (1 + exp(-(a * z + c))), q = p * (1 - p);
+                    ga += (y - p) * z, gc += y - p;
+                    aa += q * z * z, ac += q * z, cc += q;
+                }
+                double det = aa * cc - ac * ac, da = (cc * ga - ac * gc) / det, dc = (aa * gc - ac * ga) / det;
+                a += fmax(-1, fmin(1, da)), c += fmax(-1, fmin(1, dc));
+            }
+            a = fmax(a, 0.05);
+            slope = a / spread, offset = c - a * mean / spread;
+            long g = started[w];
+            printf("%d in place: the teacher gets further in %.1f%% of %ld games, worth %.2f%%; %.0f points are one step of x (%.0f s)\n", w, 100.0 * done_from[w] / g, g, worth[w] / 1e7 / g, 1 / slope, now() - t0);
+        }
+        next_block = 0;
+        on_all(steps[i], t);
+        for (int k = 0; k < threads; k++)
+            pthread_join(t[k], NULL);
+    }
+    started[w] = done_from[w] = worth[w] = to_table[w] = moves_made = 0;
 }
 
 /* ---- tests: every one the same games ---- */
@@ -273,11 +448,6 @@ static void *play_tests(void *arg)
     }
     free(seen);
     return arg;
-}
-static void on_all(void *(*work)(void *), pthread_t *t)
-{
-    for (intptr_t i = 0; i < threads; i++)
-        pthread_create(&t[i], NULL, work, (void *)(i + 1));
 }
 static float test(int n)
 {
@@ -361,7 +531,7 @@ int main(int argc, char **argv)
         else if (!strcmp(k, "--tables")) gigabytes = atof(v);
         else if (!strcmp(k, "--keep-tables")) tables_path = v;
         else if (!strcmp(k, "--teacher")) teacher = v;
-        else if (!strcmp(k, "--lessons")) lessons = atof(v);
+        else if (!strcmp(k, "--trust")) trust = atof(v);
         else if (!strcmp(k, "--head-start")) head_start = atof(v);
         else return fprintf(stderr, "unknown option %s\n", k), 2;
     }
@@ -389,12 +559,9 @@ int main(int argc, char **argv)
     int found = read_road(R, path);
     for (int w = 0; w <= longest(R); w++)
         share[w] = sqrtf(R->sets[w].tab / (float)R->sets[longest(R)].tab);
-    if (found > 0)
-        head_start = 0;
     if (found < 0)
         return fprintf(stderr, "%s is damaged, or for another goal\n", path), 1;
-    if (found && from < R->from)
-        head_start = 15; /* the stages in front are new */
+    front = found ? R->from + 1 : longest(R) + 1; /* those from there on have learned */
     R->from = from < R->from ? from : R->from;
     printf("%d boards with %d in place, %d of them for the tests; %s\n", n, from, held, found ? "carrying on" : "a new network");
     if (ask) {
@@ -406,20 +573,29 @@ int main(int argc, char **argv)
         printf("\n");
         return 0;
     }
-    if (teacher && !found) {
+    if (front > from && teacher) {
         build_sets(STAGES, NSTAGES);
         tests = calloc(KEEP_TESTS + 1, sizeof *tests);
+        samples = malloc(SAMPLES * sizeof *samples);
         if (read_net(teacher) < 1)
             return fprintf(stderr, "can't read %s\n", teacher), 1;
-        teaching = true;
     }
     double start = now(), saved = start;
-    for (long total = 0; now() - start < minutes * 60;) {
+    struct sigaction act = {.sa_handler = end_now};
+    sigaction(SIGTERM, &act, NULL);
+    for (long total = 0; now() - start < minutes * 60 && !ending;) {
         pthread_t t[64];
+        if (front > from && (front > longest(R) || stage_moves[front] >= head_start * 1e6)) {
+            front--;
+            if (teacher && pooled[front])
+                start_stage(front, t);
+            if (front == from && teacher) /* it isn't needed any more */
+                munmap(cells, ncells * sizeof *cells);
+        }
         double t0 = now();
         stopping = false;
         on_all(practise, t);
-        while (now() - t0 < every && now() - start < minutes * 60)
+        while (now() - t0 < every && now() - start < minutes * 60 && !ending && !(front > from && stage_moves[front] >= head_start * 1e6))
             usleep(100000);
         stopping = true;
         for (int i = 0; i < threads; i++)
@@ -442,7 +618,7 @@ int main(int argc, char **argv)
         for (int w = from + 1; w <= longest(R); w++)
             printf(" %.0f", 100.0 * got[w] / ntest);
         printf("\n");
-        if (now() - saved > save_every * 60 || now() - start >= minutes * 60) {
+        if (now() - saved > save_every * 60 || now() - start >= minutes * 60 || ending) {
             if (!write_road(R, path))
                 perror(path);
             saved = now();
