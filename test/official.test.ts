@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { check, press, tiles } from "../official/proof.ts";
-import { lengthOf, momentOf, slides } from "../official/video.ts";
+import { Painter, atThePage, lengthOf, momentOf, slides } from "../official/video.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const original = process.env.ORIGINAL_2048 ?? join(homedir(), "trainer-2048", "official");
@@ -156,6 +156,22 @@ test("the fast copy of the game behaves like the original", { skip: can ? false 
     compared++;
   });
   assert.ok(compared > 30_000 && Math.abs(fours / compared - 0.1) < 0.01, `${compared} moves, ${fours} fours`);
+});
+
+test("a video draws every tile and every score as the page does", { skip: firefox ? false : "needs 64-bit Arm Linux, gcc, the original and Firefox" }, async () => {
+  const all = Array.from({ length: 17 }, (_, i) => 2 ** (i + 1)), turned = (n: number) => [...all.slice(n), ...all.slice(0, n)].slice(0, 16);
+  // each tile beside others; the score of a 131072 has 7 digits, and the page must not move when it gets there
+  const boards: [number[], number, number][] = [
+    [turned(1), 2181736, 2181736], [turned(9), 999999, 3932156], [turned(4).with(5, 0), 1111111, 1111111],
+    [turned(12), 884432, 884432], [turned(7).with(0, 0), 36, 1004], [Array<number>(16).fill(0).with(6, 2), 0, 0],
+  ];
+  await atThePage(original, work, async (firefox) => {
+    const painter = await Painter.from(firefox, new Set(all), boards.map(([, score]) => score), boards.map(([, , best]) => best));
+    for (const [board, score, best] of boards) {
+      const off = await painter.off(firefox, board, score, best);
+      assert.ok(off <= 8, `${board}, ${score}, ${best}: ${off} of 255 off`);
+    }
+  });
 });
 
 test("plays the original in Firefox until the goal, and keeps the game", { skip: firefox ? false : "needs 64-bit Arm Linux, gcc, the original and Firefox" }, async () => {

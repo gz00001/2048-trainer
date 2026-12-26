@@ -67,8 +67,10 @@ const GLOW = 66; // how far the light of a yellow tile reaches
 
 /* Runs in the page once. The original's own drawing code is used from here on, without the wait for the screen. The
    digits of the scores all get the width of the widest one: a 1 is narrower, and with it the boxes would jump about at
-   every move. Everything from the heading to the board is made as large as fits, so that from one cell to the next it is a whole
-   number of pixels: every tile looks the same in every cell. Gives back where the first cell is, and that number. */
+   every move. The boxes themselves get narrower edges for scores in the millions, which else don't fit beside the title
+   and push the whole board down. Everything from the heading to the board is made as large as fits, so that from one
+   cell to the next it is a whole number of pixels: every tile looks the same in every cell. Gives back where the first
+   cell is, and that number. */
 const PREPARE = `
 const [width, height, done] = arguments, until = Date.now() + 15000;
 const ready = async () => {
@@ -76,10 +78,11 @@ const ready = async () => {
   await document.fonts.ready;
   const style = document.createElement("style"), script = document.createElement("script");
   style.textContent = "html { overflow: hidden } .tile, .tile-inner { transition: none !important; animation: none !important } .score-addition { display: none }" +
-    ".alone, .alone body { background: black !important } .alone.light, .alone.light body { background: white !important } .alone * { visibility: hidden } .alone .tile, .alone .tile-inner { visibility: visible } .digit { display: inline-block; text-align: center }";
+    ".alone, .alone body { background: black !important } .alone.light, .alone.light body { background: white !important } .alone * { visibility: hidden } .alone .tile, .alone .tile-inner { visibility: visible } .digit { display: inline-block; text-align: center } .long > * { padding-left: 15px !important; padding-right: 15px !important }";
   script.textContent = "window.requestAnimationFrame = (draw) => draw(); window.screenOf2048 = new HTMLActuator();" +
     "window.show = (cells, score, bestScore, look) => { document.documentElement.className = look; screenOf2048.actuate({ cells: JSON.parse(cells) }, { score, bestScore });" +
-    "for (const [css, number] of [['.score-container', score], ['.best-container', bestScore]]) document.querySelector(css).replaceChildren(...Array.from(number, (digit) => Object.assign(document.createElement('span'), { className: 'digit', textContent: digit }))); };";
+    "for (const [css, number] of [['.score-container', score], ['.best-container', bestScore]]) document.querySelector(css).replaceChildren(...Array.from(number, (digit) => Object.assign(document.createElement('span'), { className: 'digit', textContent: digit })));" +
+    "document.querySelector('.scores-container').classList.toggle('long', score.length + bestScore.length > 12); };";
   document.head.append(style, script);
   show("[]", "0123456789", "0", "");
   style.textContent += ".digit { width: " + Math.max(...Array.from(document.querySelectorAll(".digit"), (digit) => digit.getBoundingClientRect().width)) + "px }";
@@ -118,7 +121,7 @@ const NONE = Array<number>(16).fill(0);
 interface Cut { left: number; top: number; width: number; height: number; adds: Uint8Array; through: Uint8Array }
 
 /** Draws the game from pieces of the original's page. */
-class Painter {
+export class Painter {
   readonly picture = Buffer.alloc(ROW * HEIGHT);
   readonly #empty: Buffer;
   readonly #cuts = new Map<number, Cut>();
@@ -172,7 +175,16 @@ class Painter {
     return painter;
   }
 
-  /** `at`: how far from the first cell, in cells to the right and down. */
+  /** How far its picture of a board is from what the page draws itself: the largest difference in a colour, of 255. */
+  async off(firefox: Firefox, board: number[], score: number, best: number): Promise<number> {
+    await firefox.run(SHOW, cellsOf(board), `${score}`, `${best}`, "");
+    const right = raw(await firefox.screenshot()), mine = this.paint(still(board), score, best);
+    let off = 0;
+    for (let i = 0; i < right.length; i++) off = Math.max(off, Math.abs(right[i] - mine[i]));
+    return off;
+  }
+
+  /** `x` and `y`: how far from the first cell, in cells to the right and down. */
   paint(all: { tile: number; x: number; y: number }[], score: number, best: number): Buffer {
     const { picture } = this, { x, y, step } = this.#place;
     this.#empty.copy(picture);
@@ -196,9 +208,25 @@ class Painter {
   }
 }
 
-/* ---- the video ---- */
-
 const still = (board: number[]) => slides(board, "l").map(({ tile, from }) => ({ tile, x: from % 4, y: from >> 2 }));
+
+/** Opens the original's page in a browser as large as the video. */
+export async function atThePage<T>(game: string, work: string, use: (firefox: Firefox) => Promise<T>): Promise<T> {
+  const web = pageOf(game);
+  await new Promise<void>((ready) => web.listen(0, "127.0.0.1", ready));
+  let firefox: Firefox | undefined;
+  try {
+    firefox = await Firefox.start(join(work, "video"), false, { "layout.frame_rate": 60 }, { MOZ_HEADLESS_WIDTH: `${WIDTH}`, MOZ_HEADLESS_HEIGHT: `${HEIGHT}` });
+    await firefox.call("WebDriver:FullscreenWindow");
+    await firefox.open(`http://127.0.0.1:${(web.address() as AddressInfo).port}/`);
+    return await use(firefox);
+  } finally {
+    firefox?.stop();
+    web.close();
+  }
+}
+
+/* ---- the video ---- */
 
 /** Draws the kept game in `dir` and gives back how many pictures the video has. */
 async function video(game: string, dir: string, speed: number, fps: number, hold: number, work: string): Promise<number> {
@@ -211,25 +239,14 @@ async function video(game: string, dir: string, speed: number, fps: number, hold
   boards.push(end);
   const { best }: Times = JSON.parse(readFileSync(join(dir, "times.json"), "utf8")), bests = scores.map((score) => Math.max(best, score));
 
-  const web = pageOf(game);
-  await new Promise<void>((ready) => web.listen(0, "127.0.0.1", ready));
-  let firefox: Firefox | undefined, painter: Painter;
-  try {
-    firefox = await Firefox.start(join(work, "video"), false, { "layout.frame_rate": 60 }, { MOZ_HEADLESS_WIDTH: `${WIDTH}`, MOZ_HEADLESS_HEIGHT: `${HEIGHT}` });
-    await firefox.call("WebDriver:FullscreenWindow");
-    await firefox.open(`http://127.0.0.1:${(web.address() as AddressInfo).port}/`);
-    painter = await Painter.from(firefox, new Set(boards.flat().filter(Boolean)), scores, bests);
+  const painter = await atThePage(game, work, async (firefox) => {
+    const painter = await Painter.from(firefox, new Set(boards.flat().filter(Boolean)), scores, bests);
     for (const i of [0, 0.3, 0.6, 0.9, 1].map((part) => Math.round(part * keys.length))) {
-      await firefox.run(SHOW, cellsOf(boards[i]), `${scores[i]}`, `${bests[i]}`, "");
-      const right = raw(await firefox.screenshot()), mine = painter.paint(still(boards[i]), scores[i], bests[i]);
-      let off = 0;
-      for (let k = 0; k < right.length; k++) off = Math.max(off, Math.abs(right[k] - mine[k]));
+      const off = await painter.off(firefox, boards[i], scores[i], bests[i]);
       if (off > 8) throw new Error(`board ${i} isn't what the page draws: ${off} of 255 off`);
     }
-  } finally {
-    firefox?.stop();
-    web.close();
-  }
+    return painter;
+  });
 
   const part = join(dir, "game.part.mp4"), pictures = lengthOf(keys.length, fps, speed, hold);
   const encoder = spawn("ffmpeg", ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-video_size", `${WIDTH}x${HEIGHT}`, "-framerate", `${fps}`, "-i", "-",
@@ -249,8 +266,8 @@ async function video(game: string, dir: string, speed: number, fps: number, hold
         painter.paint(all, scores[i], bests[i]);
         drawn = now;
       }
-      await Promise.race([new Promise<void>((done) => encoder.stdin.write(painter.picture, () => done())), encoded]); // then it can be painted over
-      if (encoder.exitCode !== null) break; // `encoded` says why
+      const failed = await new Promise((done) => encoder.stdin.write(painter.picture, done)); // then it can be painted over
+      if (failed) break; // `encoded` says why
     }
     encoder.stdin.end();
     await encoded;
