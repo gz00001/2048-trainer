@@ -4,7 +4,6 @@
  *
  *   gcc -O3 -mcpu=native -fno-strict-aliasing -o bot bot.c -lpthread -lm
  *   ./bot best.net --socket /run/user/1000/bot.sock     answers whoever connects: a board in, a move out
- *   ./bot best.net --web /tmp/bot.sock                  answers many moves at once, for the web page in space/
  *   ./bot best.net --games 300                          plays on its own copy of the game to see how far it gets
  *
  * --tables   how many GB the endgame tables may take (default 3.6, which holds all of them; 0 is none)
@@ -445,57 +444,6 @@ static void forget_mind(mind_t *m)
 
 /* ---- answering ---- */
 
-/* The new tile of the original game's page: first which tile, then where, counting the empty cells column by column.
- * `s` is where the page's random numbers are (space/bot.js makes them with next_random too). */
-static void tile_of_the_page(uint8_t *b, u32 *s)
-{
-    int empty[16], n = 0, tile = next_random(s) / 4294967296.0 < 0.9 ? 1 : 2;
-    for (int x = 0; x < 4; x++)
-        for (int y = 0; y < 4; y++)
-            if (!b[4 * y + x])
-                empty[n++] = 4 * y + x;
-    if (n)
-        b[empty[(int)(next_random(s) / 4294967296.0 * n)]] = tile;
-}
-/* A web page asks for up to MANY moves at once: its board, its random numbers and how many. The answer is the board and
- * the random numbers after them, how many there are (fewer if the game is over), and a character for each, 0 to 3.
- * The moves don't depend on the random numbers, which only say what the page will do in between. */
-#define MANY 1000
-typedef struct {
-    uint8_t cells[16];
-    u32 random, count;
-} page_t;
-static void *answer_page(void *arg)
-{
-    int line = (intptr_t)arg;
-    mind_t m = new_mind();
-    struct {
-        page_t page;
-        char moves[MANY];
-    } a;
-    while (recv(line, &a.page, sizeof a.page, MSG_WAITALL) == sizeof a.page) {
-        u32 n = 0, count = a.page.count < MANY ? a.page.count : MANY;
-        bool fine = true;
-        for (int k = 0; k < 16; k++)
-            fine &= a.page.cells[k] < 18;
-        for (; fine && n < count; n++) {
-            bool by_table;
-            int d = decide(&m, a.page.cells, &by_table);
-            if (d < 0)
-                break;
-            play_move(a.page.cells, d, a.page.cells);
-            tile_of_the_page(a.page.cells, &a.page.random);
-            a.moves[n] = '0' + d;
-        }
-        a.page.count = n;
-        if (send(line, &a, sizeof a.page + n, MSG_NOSIGNAL) != (ssize_t)(sizeof a.page + n))
-            break;
-    }
-    close(line);
-    forget_mind(&m);
-    return NULL;
-}
-
 static void *answer(void *arg)
 {
     int line = (intptr_t)arg;
@@ -512,7 +460,7 @@ static void *answer(void *arg)
     forget_mind(&m);
     return NULL;
 }
-static int serve(const char *path, void *(*answer)(void *))
+static int serve(const char *path)
 {
     struct sockaddr_un at = {.sun_family = AF_UNIX};
     int s = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -641,7 +589,7 @@ static int read_starts(const char *path)
 }
 
 /* the options of one measurement, or of the whole program; false if one is wrong */
-static const char *net_path, *socket_path, *web_path, *road_paths[8];
+static const char *net_path, *socket_path, *road_paths[8];
 static int nroads;
 static double gigabytes = 3.6;
 static const char *tables_path;
@@ -656,7 +604,6 @@ static bool options(int argc, char **argv, bool first)
     for (int i = 0; i + 1 < argc; i += 2) {
         char *v = argv[i + 1];
         if (first && !strcmp(argv[i], "--socket")) socket_path = v;
-        else if (first && !strcmp(argv[i], "--web")) web_path = v;
         else if (first && !strcmp(argv[i], "--tables")) gigabytes = atof(v);
         else if (first && !strcmp(argv[i], "--keep-tables")) tables_path = v;
         else if (!strcmp(argv[i], "--optimism")) optimism = atof(v);
@@ -725,12 +672,6 @@ static int follow(const char *plan)
     return 0;
 }
 
-static void *tables_later(void *arg)
-{
-    make_tables(threads, tables_path);
-    return arg;
-}
-
 int main(int argc, char **argv)
 {
     const char *plan = NULL;
@@ -738,8 +679,8 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--plan"))
             plan = argv[i + 1];
     net_path = argv[1];
-    if (argc < 4 || !options(argc - 2, argv + 2, true) || !!socket_path + !!web_path + (ngames > 0) + !!plan != 1) {
-        fprintf(stderr, "usage: bot NETWORK (--socket PATH | --web PATH | --games N | --plan FILE) [--tables GB [--keep-tables FILE]] [--threads N] [--look N] [--seed N] [--start FILE] [--until N] [--keep-at N,... --pool P]\n");
+    if (argc < 4 || !options(argc - 2, argv + 2, true) || !!socket_path + (ngames > 0) + !!plan != 1) {
+        fprintf(stderr, "usage: bot NETWORK (--socket PATH | --games N | --plan FILE) [--tables GB [--keep-tables FILE]] [--threads N] [--look N] [--seed N] [--start FILE] [--until N] [--keep-at N,... --pool P]\n");
         return 2;
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -779,16 +720,10 @@ int main(int argc, char **argv)
         fprintf(stderr, "%.2f GB is too little for the tables, or more than there is\n", gigabytes);
         return 1;
     }
-    if (web_path) { /* visitors don't wait for the tables: until they are there the network plays alone */
-        pthread_t t;
-        if (gigabytes > 0 && !pthread_create(&t, NULL, tables_later, NULL))
-            pthread_detach(t);
-        return serve(web_path, answer_page);
-    }
     if (gigabytes > 0)
         make_tables(threads, tables_path);
     if (socket_path)
-        return serve(socket_path, answer);
+        return serve(socket_path);
     if (plan)
         return follow(plan);
     measure();

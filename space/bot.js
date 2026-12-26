@@ -1,24 +1,12 @@
 /*
  * Lets the bot play the original 2048. Loaded just before the game's own js/application.js, which starts the game.
  *
- * The game's files are unchanged. This script keeps hold of the game it starts, and hands it moves the way its own
- * keyboard code does. It also gives the page random numbers from a sequence that the server knows, so that the server
- * can answer many moves at once: the new tiles are as random as ever, only predictable for someone who knows the number
- * the sequence started with. The bot doesn't look at them. It decides every move from the board alone.
+ * The game's files are unchanged. This script keeps hold of the game it starts, sends the board to the bot (worker.js)
+ * and hands the game its moves, the way the game's own keyboard code does.
  */
 (function () {
   var DIGITS = "0123456789abcdefgh"; // 0 is empty, 1 a 2, g a 65536
   var SPEEDS = [2, 5, 10, 25, 60, 200]; // moves a second
-  var seed = crypto.getRandomValues(new Uint32Array(1))[0];
-
-  // mulberry32, as in native/engine.h
-  Math.random = function () {
-    seed = (seed + 0x6d2b79f5) >>> 0;
-    var t = seed;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
 
   var game;
   var Original = GameManager;
@@ -41,69 +29,79 @@
 
   var button, slider, speedText, line;
   var playing = true, speed = 10;
-  var batches = []; // answers of the server that are still to be played: { from, moves, board, seed }
-  var played = 0; // moves of the first one that have been made
-  var asking = false, wait = 0; // no new question before this time
+  var worker, thinking = false, answer = null;
   var due = 0, last = 0, restartAt = 0;
   var moving = false; // a move of the bot, not of the visitor
-  var moves = 0, apart = 0; // for the tests
+  var moves = 0; // for the tests
+  var loading = null, trouble = null;
+  var tables = null; // the worker that works out the endgame tables, or false once it is done
 
-  function ask() {
-    var tail = batches[batches.length - 1];
-    var from = tail ? tail.board : boardNow();
-    var fromSeed = tail ? tail.seed : seed;
-    var count = Math.min(500, Math.max(10, Math.ceil(speed * 1.5)));
-    asking = true;
-    fetch("moves", { method: "POST", body: JSON.stringify({ board: from, seed: fromSeed, count: count }) })
-      .then(function (answer) {
-        if (!answer.ok) throw answer.status;
-        return answer.json();
-      })
-      .then(function (answer) {
-        asking = false;
-        var now = batches[batches.length - 1];
-        // the visitor may have moved, or started a new game, while the bot was thinking
-        if (now !== tail || (!tail && (from !== boardNow() || fromSeed !== seed))) return;
-        if (answer.moves) batches.push({ moves: answer.moves, board: answer.board, seed: answer.seed });
-        say();
-      })
-      .catch(function () {
-        asking = false;
-        wait = performance.now() + 2000;
-        say("Waiting for the bot to wake up.");
-      });
+  // The endgame tables take half a gigabyte: none for a phone, or for a computer that says it has little memory.
+  var room = window.matchMedia("(pointer: fine)").matches && !(navigator.deviceMemory < 8);
+
+  function think() {
+    if (thinking || game.over || (answer && answer.board === boardNow())) return;
+    thinking = true;
+    worker.postMessage({ board: boardNow() });
+    if (tables === null && room && /[b-g]/.test(boardNow())) workOutTables(); // from a 2048 on
   }
 
-  function left() {
-    var n = -played;
-    batches.forEach(function (batch) { n += batch.moves.length; });
-    return n;
-  }
-
-  function forget() {
-    batches = [];
-    played = 0;
-  }
-
-  function step() {
-    if (game.won && game.keepPlaying !== true) game.inputManager.emit("keepPlaying"); // 2048 is only the start
-    var batch = batches[0];
-    moving = true;
-    game.inputManager.emit("move", +batch.moves[played++]);
-    moving = false;
-    moves++;
-    if (played === batch.moves.length) {
-      if (batch.board === boardNow() && batch.seed === seed) {
-        batches.shift();
-        played = 0;
-      } else {
-        apart++; // the page and the server don't agree: ask again from this board
-        forget();
-      }
+  function workOutTables() {
+    tables = new Worker("bot/tables.js");
+    tables.onmessage = function (event) {
+      if (event.data === "done") end();
+      else worker.postMessage(event.data, [event.data.places.buffer]);
+    };
+    tables.onerror = end; // no room for them: the bot plays without
+    function end() {
+      tables.terminate();
+      tables = false;
+      say();
     }
+    say();
   }
 
-  // Above 60 moves a second several fall in one picture: the page only has to draw the last.
+  /** A 2048 is only the start. The game's "You win!" isn't drawn if the bot made it. */
+  function keepGoing() {
+    if (!game.won || game.keepPlaying === true) return;
+    game.inputManager.emit("keepPlaying");
+    if (latest) latest[1].terminated = false;
+  }
+
+  /** Makes the moves that are due. Above 60 a second there are several for each picture. */
+  function play() {
+    if (!playing || game.over) return;
+    if (due >= 1 && answer && answer.board === boardNow()) {
+      due -= 1;
+      keepGoing();
+      moving = true;
+      game.inputManager.emit("move", answer.move);
+      moving = false;
+      keepGoing();
+      moves++;
+    }
+    think();
+  }
+
+  function hear(event) {
+    var data = event.data;
+    if ("move" in data) {
+      thinking = false;
+      answer = data;
+      if (loading !== null || trouble) {
+        loading = trouble = null;
+        due = 0;
+        say();
+      }
+      play();
+      return;
+    }
+    if ("loading" in data) loading = data.loading, trouble = null;
+    if ("trouble" in data) trouble = data.trouble;
+    say();
+  }
+
+  // The page only has to draw the last move of each picture.
   var draw, latest;
   function drawOncePerFrame() {
     draw = game.actuator.actuate;
@@ -125,23 +123,23 @@
       if (now >= restartAt) {
         restartAt = 0;
         game.inputManager.emit("restart");
-        drawLatest();
       }
     } else if (playing) {
       restartAt = 0;
       due = Math.min(due + (passed * speed) / 1000, speed / 4 + 1);
-      while (due >= 1 && left() > 0 && !game.over) {
-        due -= 1;
-        step();
-      }
-      if (!asking && now >= wait && !game.over && left() < speed) ask();
+      play();
     }
     drawLatest();
     window.requestAnimationFrame(frame);
   }
 
-  function say(text) {
-    line.textContent = text || (playing ? "The bot is playing. Press an arrow key or swipe to take over." : "It’s your turn. The bot can carry on from any board.");
+  function say() {
+    var text = "It’s your turn. The bot can carry on from any board.";
+    if (trouble === "browser") text = "This browser is too old for the bot, but you can play yourself.";
+    else if (playing && trouble) text = "The download failed. Trying again.";
+    else if (playing && loading !== null) text = "Loading what the bot has learned: " + Math.round(100 * loading) + "%";
+    else if (playing) text = "The bot is playing. Press an arrow key or swipe to take over." + (tables ? " It’s also working out its endgames, which takes a few minutes." : "");
+    line.textContent = text;
     button.textContent = playing ? "Pause the bot" : "Let the bot play";
   }
 
@@ -165,16 +163,14 @@
     speedText = document.getElementById("bot-speed-text");
     line = document.getElementById("bot-line");
     drawOncePerFrame();
+    worker = new Worker("bot/worker.js");
+    worker.onmessage = hear;
 
     var move = game.inputManager.events.move[0];
     game.inputManager.events.move[0] = function (direction) {
-      if (!moving) {
-        if (playing) setPlaying(false);
-        forget();
-      }
+      if (!moving && playing) setPlaying(false);
       move(direction);
     };
-    game.inputManager.on("restart", forget);
 
     button.addEventListener("click", function () { setPlaying(!playing); });
     slider.max = SPEEDS.length - 1;
@@ -185,5 +181,5 @@
     window.requestAnimationFrame(frame);
   }
 
-  window.bot = { board: boardNow, count: function () { return { moves: moves, apart: apart }; } }; // for the tests
+  window.bot = { board: boardNow, moves: function () { return moves; } }; // for the tests
 })();

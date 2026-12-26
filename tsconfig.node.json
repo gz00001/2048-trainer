@@ -4,5 +4,5 @@
     "lib": ["ES2023", "DOM"],
     "types": ["node"]
   },
-  "include": ["src/core", "scripts", "test", "official"]
+  "include": ["src/core", "scripts", "test", "official", "space"]
 }

@@ -82,13 +82,18 @@ Every big tile that has to stay put takes a cell away from building the next, an
 
 ### On a web page
 
-`space/` puts the bot on a web page, as a Docker image for a Hugging Face Space. The original game runs in the visitor's browser with its own scripts and styles, the bot sends the moves, and the visitor can take over at any time. `server.mjs` serves the page and answers with up to 500 moves at once, so the speed doesn't depend on the connection.
+`space/` puts the bot on a web page that needs no server, for a [Hugging Face Space](https://huggingface.co/spaces/gz00001/2048). The original game runs with its own scripts and styles, the bot plays it in a worker beside the page, and the visitor can take over at any time.
+
+- **The network** is the one the Pi trained, in 51 MB instead of 505. A page doesn't need what the weights use to learn, nor the tables above an 8192, since larger tiles are halved anyway, and it can round every weight to a multiple of 8. The first 11 MB are enough to start, the rest is loaded once the tiles get that large.
+- **The endgame tables** are worked out in the browser, in a second worker: the ones for the last step to a 16384 and to a 32768, 103 million boards in half a gigabyte. That takes four minutes and starts with the first 2048. Phones and computers with little memory play without them.
+- **How strong it is:** with the same settings, the player in C makes a 16384 in 88% of 600 games and a 32768 in 26%. From 1,000 points before a 32768, the page's own code gets there in 51% of 5,472 games, which is as good as the player in C with those tables. With all of them it is 56%.
 
 ```
-gcc -O3 -march=native -fno-strict-aliasing -o native/bot native/bot.c -lpthread -lm   # any 64-bit computer with Linux
-node space/make-page.mjs GAME PAGE                                                     # the original with the bot added
-node space/server.mjs --page PAGE --bot native/bot --net DIR/best.net                  # http://localhost:7860
+node --experimental-strip-types space/pack.ts DIR/best.net SMALL    # the network, small enough for a page
+node space/make-page.mjs GAME SMALL PAGE                            # the original with the bot added: any web server will do
 ```
+
+`space/hub/` is everything the Space itself holds. Hugging Face builds the page from this repository whenever one of those files changes there.
 
 The site at the top doesn't use any of this yet. An earlier plan for that is in `docs/superpowers/specs/2026-12-14-big-network-design.md`.
 

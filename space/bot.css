@@ -26,8 +26,6 @@
 .bot-bar output { flex: none; width: 150px; font-variant-numeric: tabular-nums; }
 .bot-line { min-height: 1.65em; margin: 10px 0 0; }
 .above-game .game-intro { max-width: 340px; }
-.bot-table { border-collapse: collapse; margin: 14px 0; }
-.bot-table th, .bot-table td { padding: 4px 24px 4px 0; text-align: left; font-variant-numeric: tabular-nums; }
 
 .bot-fast .tile, .bot-fast .tile .tile-inner { transition: none; animation: none; }
 .bot-fast .score-addition { display: none; }

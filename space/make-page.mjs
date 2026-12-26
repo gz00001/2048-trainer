@@ -1,18 +1,21 @@
 /**
- * Puts the page together from Gabriele Cirulli's original 2048: node make-page.mjs ORIGINAL PAGE
+ * Puts the page together: node space/make-page.mjs ORIGINAL NETWORK PAGE
  *
- * The game's scripts and styles are copied as they are. Only the text around the board changes: the bar for the bot is
- * new, and the original's note that it is the official site would not be true here.
+ * ORIGINAL is Gabriele Cirulli's 2048, and NETWORK the folder that pack.ts made. The game's scripts and styles are copied
+ * as they are. Only the text around the board changes: the bar for the bot is new, and the original's note that it is
+ * the official site would not be true here. Everything of the bot is in the folder bot.
  */
+import { build } from "esbuild";
 import { copyFileSync, cpSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const [original, page] = process.argv.slice(2);
+const [original, network, page] = process.argv.slice(2);
 const here = dirname(fileURLToPath(import.meta.url));
-cpSync(original, page, { recursive: true, filter: (path) => !/[\\/]\.git$/.test(path) });
-copyFileSync(join(here, "bot.js"), join(page, "js", "bot.js"));
-copyFileSync(join(here, "bot.css"), join(page, "style", "bot.css"));
+for (const part of ["js", "style/main.css", "style/fonts", "meta", "favicon.ico", "LICENSE.txt"]) cpSync(join(original, part), join(page, part), { recursive: true });
+cpSync(network, join(page, "bot"), { recursive: true });
+await build({ entryPoints: ["worker.ts", "tables.ts"].map((file) => join(here, file)), outdir: join(page, "bot"), bundle: true, target: "es2022", logLevel: "warning" });
+for (const file of ["bot.js", "bot.css"]) copyFileSync(join(here, file), join(page, "bot", file));
 
 let html = readFileSync(join(original, "index.html"), "utf8");
 /** Replaces exactly one place, so a changed original can't go unnoticed. */
@@ -25,7 +28,7 @@ const note = html.match(/<p>\s*<strong class="important">Note:<\/strong>[\s\S]*?
 if (!note) throw new Error("the original's note isn't in index.html");
 
 change("<title>2048</title>", "<title>2048, played by a bot</title>");
-change('<link href="style/main.css" rel="stylesheet" type="text/css">', '<link href="style/main.css" rel="stylesheet" type="text/css">\n  <link href="style/bot.css" rel="stylesheet" type="text/css">');
+change('<link href="style/main.css" rel="stylesheet" type="text/css">', '<link href="style/main.css" rel="stylesheet" type="text/css">\n  <link href="bot/bot.css" rel="stylesheet" type="text/css">');
 change('<p class="game-intro">Join the numbers and get to the <strong>2048 tile!</strong></p>', '<p class="game-intro">A bot that taught itself is playing, and it doesn’t stop at the <strong>2048 tile.</strong></p>');
 change(
   '<p class="game-explanation">',
@@ -38,5 +41,5 @@ change(
     <p class="game-explanation">`,
 );
 change(note[0], readFileSync(join(here, "about.html"), "utf8").trim());
-change('<script src="js/application.js"></script>', '<script src="js/bot.js"></script>\n  <script src="js/application.js"></script>');
+change('<script src="js/application.js"></script>', '<script src="bot/bot.js"></script>\n  <script src="js/application.js"></script>');
 writeFileSync(join(page, "index.html"), html);
