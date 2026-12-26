@@ -347,16 +347,17 @@ static void check_tables(void)
     OK(left == likely, "%d of the %d likely boards are found", left, likely);
     munmap(buckets, nbuckets * sizeof *buckets);
 
-    /* so full that some boards end up in the bucket after their own */
+    /* So full that some boards end up in the bucket after their own. As chance has it, a few find both buckets full, as
+     * in the real tables (0.04% there): no more than one in 10,000. */
     OK(make_room(2.0 * all / SLOTS * sizeof *buckets / (1 << 30)), "no room for tight tables");
     build_tables(4, false);
     int guests = 0;
     for (u64 i = 0; i < nbuckets; i++)
         for (int j = 0; j < buckets[i].used; j++)
             guests += buckets[i].mid[j] >> 4 & 1;
-    OK(guests > 20 && !no_room, "%d boards in the next bucket, %lld without room", guests, (long long)no_room);
+    OK(guests > 20 && no_room <= all / 10000, "%lld boards, %d of them in the next bucket, %lld without room", all, guests, (long long)no_room);
     prune(0); /* forgets none, but may move some back */
-    there = compare_all(&likely);
+    there = compare_all(&(int){INT_MIN}); /* the boards that didn't fit leave holes in what follows from the others */
     OK(there == boards_kept, "loses %lld boards in the next bucket", boards_kept - there);
     munmap(buckets, nbuckets * sizeof *buckets);
     lowest[FIVE] = 8, highest[FIVE] = 9, lowest[SIX] = 7, highest[SIX] = lowest[SEVEN] = highest[SEVEN] = 10;
