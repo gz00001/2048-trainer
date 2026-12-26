@@ -225,7 +225,7 @@ async function play(id: number): Promise<void> {
       for (let kept = false; ; ) {
         const stretch = await firefox.runAsBrowser(PLAY, port, id, goal, passed ? 0 : milestone, kept);
         moves += stretch.moves;
-        kept = stretch.why === "won";
+        if (stretch.why !== "milestone") kept = stretch.why === "won"; // the click on "Keep going" is saved with the next move
         if (stretch.why === "won") await firefox.click(".keep-playing-button");
         else if (stretch.why === "goal") return void (await keepGame(firefox, id, stretch.last, goal));
         else if (stretch.why === "milestone") passed = await keepGame(firefox, id, stretch.last, milestone);
