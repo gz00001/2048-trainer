@@ -3,7 +3,7 @@
  *   node official/video.ts GAME DIR
  *
  * GAME    the folder with the original's index.html
- * DIR     the kept game. The video is DIR/game.mp4, 1920 x 1080.
+ * DIR     the kept game. The video is DIR/game.mp4, 3840 x 2160.
  * --speed moves a second (default 10, about what very quick fingers do; the game itself was played far faster)
  * --fps   pictures a second (default 60)
  * --hold  how long the last board stays, in seconds (default 5)
@@ -62,14 +62,21 @@ export function slides(board: number[], key: string): { tile: number; from: numb
 
 /* ---- the page, and what is cut out of its pictures ---- */
 
-const WIDTH = 1920, HEIGHT = 1080, ROW = 3 * WIDTH;
-const GLOW = 66; // how far the light of a yellow tile reaches
+const WIDTH = 3840, HEIGHT = 2160;
+const GLOW = 132; // how far the light of a yellow tile reaches
+
+/** Pictures are kept as a video stores them (yuv420p): how bright every pixel is, then two planes for the colour, with one
+ *  value for 2 x 2 pixels. So everything here begins and ends at an even pixel, and nothing has to be converted later. */
+const PLANES = [{ from: 0, part: 1 }, { from: WIDTH * HEIGHT, part: 2 }, { from: (WIDTH * HEIGHT * 5) / 4, part: 2 }];
+const SIZE = (WIDTH * HEIGHT * 3) / 2;
+const COLOURS = "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p";
+const even = (x: number) => 2 * Math.round(x / 2);
 
 /* Runs in the page once. The original's own drawing code is used from here on, without the wait for the screen. The
    digits of the scores all get the width of the widest one: a 1 is narrower, and with it the boxes would jump about at
    every move. The boxes themselves get narrower edges for scores in the millions, which else don't fit beside the title
    and push the whole board down. Everything from the heading to the board is made as large as fits, so that from one
-   cell to the next it is a whole number of pixels: every tile looks the same in every cell. Gives back where the first
+   cell to the next it is an even number of pixels: every tile looks the same in every cell. Gives back where the first
    cell is, and that number. */
 const PREPARE = `
 const [width, height, done] = arguments, until = Date.now() + 15000;
@@ -87,7 +94,7 @@ const ready = async () => {
   show("[]", "0123456789", "0", "");
   style.textContent += ".digit { width: " + Math.max(...Array.from(document.querySelectorAll(".digit"), (digit) => digit.getBoundingClientRect().width)) + "px }";
   const heading = document.querySelector(".heading"), board = document.querySelector(".game-container");
-  const larger = Math.floor((121 * height) / (board.getBoundingClientRect().bottom - heading.getBoundingClientRect().top + 40)) / 121;
+  const larger = (2 * Math.floor((121 * height) / (board.getBoundingClientRect().bottom - heading.getBoundingClientRect().top + 40) / 2)) / 121;
   document.documentElement.style.zoom = larger;
   const top = heading.getBoundingClientRect().top, bottom = board.getBoundingClientRect().bottom;
   document.body.style.marginTop = parseFloat(getComputedStyle(document.body).marginTop) + (height - bottom - top) / 2 / larger + "px";
@@ -107,25 +114,26 @@ done({ top, bottom, score: digits(".score-container"), best: digits(".best-conta
 
 interface Digits { top: number; bottom: number; score: [number, number][]; best: [number, number][] }
 
-/** A picture as it is stored: red, green and blue of every pixel. */
+/** A picture of the page as a video stores it. */
 function raw(png: Buffer): Buffer {
-  const { stdout, stderr } = spawnSync("ffmpeg", ["-v", "error", "-f", "png_pipe", "-i", "-", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], { input: png, maxBuffer: 1 << 26 });
-  if (stdout?.length !== ROW * HEIGHT) throw new Error(`ffmpeg can't read a picture of the page: ${stderr}`);
+  const { stdout, stderr } = spawnSync("ffmpeg", ["-v", "error", "-f", "png_pipe", "-i", "-", "-vf", COLOURS, "-f", "rawvideo", "-"], { input: png, maxBuffer: 2 * SIZE });
+  if (stdout?.length !== SIZE) throw new Error(`ffmpeg can't read a picture of the page: ${stderr}`);
   return stdout;
 }
 
 const cellsOf = (board: number[]) => JSON.stringify([0, 1, 2, 3].map((x) => [0, 1, 2, 3].map((y) => (board[4 * y + x] ? { x, y, value: board[4 * y + x] } : null))));
 const NONE = Array<number>(16).fill(0);
 
-/** A tile cut out: for every pixel what it adds, and how much of what is behind it is still seen (0 to 255). */
-interface Cut { left: number; top: number; width: number; height: number; adds: Uint8Array; through: Uint8Array }
+/** A tile cut out, in each of the planes: for every pixel what it adds, and how much of what is behind it is still seen,
+ *  both in 1/256. */
+interface Cut { left: number; top: number; width: number; height: number; planes: { adds: Uint16Array; through: Uint16Array }[] }
 
 /** Draws the game from pieces of the original's page. */
 export class Painter {
-  readonly picture = Buffer.alloc(ROW * HEIGHT);
+  readonly picture = Buffer.alloc(SIZE);
   readonly #empty: Buffer;
   readonly #cuts = new Map<number, Cut>();
-  readonly #numbers = new Map<string, { digits: Digits; strips: Buffer[] }>();
+  readonly #numbers = new Map<string, { digits: Digits; strips: Buffer[][] }>();
   readonly #place: { x: number; y: number; step: number };
 
   private constructor(empty: Buffer, place: { x: number; y: number; step: number }) {
@@ -137,45 +145,54 @@ export class Painter {
   static async from(firefox: Firefox, all: Set<number>, scores: number[], bests: number[]): Promise<Painter> {
     const place = await firefox.run(PREPARE, WIDTH, HEIGHT);
     if (typeof place === "string") throw new Error(place);
-    if (Math.abs(place.step - Math.round(place.step)) > 0.01) throw new Error(`the cells are ${place.step} pixels apart`);
+    if (Math.abs(place.step - even(place.step)) > 0.01) throw new Error(`the cells are ${place.step} pixels apart`);
     const show = (board: number[], score: string, best: string, look = ""): Promise<Digits> => firefox.run(SHOW, cellsOf(board), score, best, look);
     const see = async () => raw(await firefox.screenshot());
 
     await show(NONE, "0", "0");
-    const painter = new Painter(await see(), { x: Math.round(place.x), y: Math.round(place.y), step: Math.round(place.step) });
+    const painter = new Painter(await see(), { x: even(place.x), y: even(place.y), step: even(place.step) });
 
-    // alone on black it is what it adds, and what more there is on white comes through it
-    const left = Math.round(place.x) - GLOW, top = Math.round(place.y) - GLOW, size = Math.round(place.step) + 2 * GLOW;
+    // alone on black it is what it adds, and what more there is on white comes through it: black is 16, white is 235
+    const { x, y, step } = painter.#place, left = x - GLOW, top = y - GLOW, size = step + 2 * GLOW;
     for (const tile of all) {
       const board = NONE.with(0, tile);
       await show(board, "0", "0", "alone");
       const dark = await see();
       await show(board, "0", "0", "alone light");
-      const light = await see(), seen = (x: number, y: number) => light[ROW * y + 3 * x + 1] - dark[ROW * y + 3 * x + 1] < 255;
-      const there = Array.from({ length: size }, (_, i) => i), xs = there.filter((x) => there.some((y) => seen(left + x, top + y))), ys = there.filter((y) => there.some((x) => seen(left + x, top + y)));
-      const width = xs.at(-1)! - xs[0] + 1, height = ys.at(-1)! - ys[0] + 1, adds = new Uint8Array(3 * width * height), through = new Uint8Array(3 * width * height);
-      for (let y = 0; y < height; y++)
-        for (let x = 0, at = ROW * (top + ys[0] + y) + 3 * (left + xs[0]); x < 3 * width; x++, at++) {
-          adds[3 * width * y + x] = dark[at];
-          through[3 * width * y + x] = Math.max(0, light[at] - dark[at]);
-        }
-      painter.#cuts.set(tile, { left: xs[0] - GLOW, top: ys[0] - GLOW, width, height, adds, through });
+      const light = await see(), through = (x: number, y: number) => Math.max(0, light[WIDTH * y + x] - dark[WIDTH * y + x]) / 219;
+      let [x0, x1, y0, y1] = [size, 0, size, 0];
+      for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) if (through(left + x, top + y) < 1) (x0 = Math.min(x0, x)), (x1 = Math.max(x1, x)), (y0 = Math.min(y0, y)), (y1 = Math.max(y1, y));
+      (x0 -= x0 % 2), (y0 -= y0 % 2);
+      const width = x1 + 2 - x0 - ((x1 - x0) % 2), height = y1 + 2 - y0 - ((y1 - y0) % 2);
+      const planes = PLANES.map(({ from, part }, plane) => {
+        const w = width / part, h = height / part, adds = new Uint16Array(w * h), seen = new Uint16Array(w * h);
+        for (let y = 0; y < h; y++)
+          for (let x = 0; x < w; x++) {
+            const px = left + x0 + part * x, py = top + y0 + part * y;
+            const t = plane ? (through(px, py) + through(px + 1, py) + through(px, py + 1) + through(px + 1, py + 1)) / 4 : through(px, py);
+            seen[w * y + x] = Math.round(256 * t);
+            adds[w * y + x] = Math.max(0, Math.round(256 * (dark[from + (WIDTH / part) * (py / part) + px / part] - (plane ? 128 : 16) * t)));
+          }
+        return { adds, through: seen };
+      });
+      painter.#cuts.set(tile, { left: x0 - GLOW, top: y0 - GLOW, width, height, planes });
     }
 
     // every digit in every place, for every length that the two scores have
     for (const length of new Set(scores.map((score, i) => `${`${score}`.length} ${`${bests[i]}`.length}`))) {
-      const [score, best] = length.split(" ").map(Number), strips: Buffer[] = [];
+      const [score, best] = length.split(" ").map(Number), strips: Buffer[][] = [];
       let digits!: Digits;
       for (const digit of "0123456789") {
-        digits = await show(NONE, digit.repeat(score), digit.repeat(best));
-        strips.push(Buffer.from((await see()).subarray(ROW * Math.floor(digits.top), ROW * Math.ceil(digits.bottom))));
+        const at = await show(NONE, digit.repeat(score), digit.repeat(best)), seen = await see();
+        digits = { top: 2 * Math.floor(at.top / 2), bottom: 2 * Math.ceil(at.bottom / 2), score: at.score, best: at.best };
+        strips.push(PLANES.map(({ from, part }) => Buffer.from(seen.subarray(from + ((WIDTH / part) * digits.top) / part, from + ((WIDTH / part) * digits.bottom) / part))));
       }
       painter.#numbers.set(length, { digits, strips });
     }
     return painter;
   }
 
-  /** How far its picture of a board is from what the page draws itself: the largest difference in a colour, of 255. */
+  /** How far its picture of a board is from what the page draws itself: the largest difference of a value, of 255. */
   async off(firefox: Firefox, board: number[], score: number, best: number): Promise<number> {
     await firefox.run(SHOW, cellsOf(board), `${score}`, `${best}`, "");
     const right = raw(await firefox.screenshot()), mine = this.paint(still(board), score, best);
@@ -188,21 +205,23 @@ export class Painter {
   paint(all: { tile: number; x: number; y: number }[], score: number, best: number): Buffer {
     const { picture } = this, { x, y, step } = this.#place;
     this.#empty.copy(picture);
-    const { digits, strips } = this.#numbers.get(`${`${score}`.length} ${`${best}`.length}`)!, top = Math.floor(digits.top);
-    strips[0].copy(picture, ROW * top);
-    for (const [number, places] of [[score, digits.score], [best, digits.best]] as const)
-      places.forEach(([from, to], i) => {
-        const strip = strips[Number(`${number}`[i])], start = 3 * Math.round(from), end = 3 * Math.round(to);
-        for (let row = 0; row < strip.length; row += ROW) strip.copy(picture, ROW * top + row + start, row + start, row + end);
-      });
+    const { digits, strips } = this.#numbers.get(`${`${score}`.length} ${`${best}`.length}`)!;
+    PLANES.forEach(({ from, part }, plane) => {
+      const row = WIDTH / part, top = from + (row * digits.top) / part;
+      strips[0][plane].copy(picture, top);
+      for (const [number, places] of [[score, digits.score], [best, digits.best]] as const)
+        places.forEach(([left, right], i) => {
+          const strip = strips[Number(`${number}`[i])][plane], start = even(left) / part, end = even(right) / part;
+          for (let at = 0; at < strip.length; at += row) strip.copy(picture, top + at + start, at + start, at + end);
+        });
+    });
     for (const one of all) {
-      const { left, top, width, height, adds, through } = this.#cuts.get(one.tile)!;
-      let at = 0, to = ROW * (y + top + Math.round(one.y * step)) + 3 * (x + left + Math.round(one.x * step));
-      for (let row = 0; row < height; row++, to += ROW)
-        for (let i = 0; i < 3 * width; i++, at++) {
-          const behind = through[at];
-          picture[to + i] = behind === 0 ? adds[at] : behind === 255 ? picture[to + i] : adds[at] + ((picture[to + i] * behind + 127) / 255 | 0);
-        }
+      const { left, top, width, height, planes } = this.#cuts.get(one.tile)!, tx = x + left + even(one.x * step), ty = y + top + even(one.y * step);
+      for (let plane = 0; plane < 3; plane++) {
+        const { from, part } = PLANES[plane], { adds, through } = planes[plane], w = width / part, h = height / part, row = WIDTH / part;
+        for (let y = 0, at = 0, to = from + (row * ty) / part + tx / part; y < h; y++, to += row)
+          for (let x = 0; x < w; x++, at++) if (through[at] !== 256) picture[to + x] = (adds[at] + picture[to + x] * through[at] + 128) >> 8;
+      }
     }
     return picture;
   }
@@ -249,9 +268,10 @@ async function video(game: string, dir: string, speed: number, fps: number, hold
   });
 
   const part = join(dir, "game.part.mp4"), pictures = lengthOf(keys.length, fps, speed, hold);
-  const encoder = spawn("ffmpeg", ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-video_size", `${WIDTH}x${HEIGHT}`, "-framerate", `${fps}`, "-i", "-",
-    "-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-    "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-movflags", "+faststart", part], { stdio: ["pipe", "inherit", "inherit"] });
+  const colours = ["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]; // on both sides, or ffmpeg converts them
+  const encoder = spawn("ffmpeg", ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-video_size", `${WIDTH}x${HEIGHT}`, "-framerate", `${fps}`, ...colours, "-i", "-", ...colours,
+    // as few pictures as possible are held at a time: in 4K each takes 12 MB, and the player beside this needs its memory
+    "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-x264-params", "threads=4:sliced-threads=1:rc-lookahead=0:mbtree=0:sync-lookahead=0:bframes=0", part], { stdio: ["pipe", "inherit", "inherit"] });
   const encoded = new Promise<void>((done, failed) => {
     encoder.on("error", failed);
     encoder.on("exit", (code) => (code === 0 ? done() : failed(new Error(`ffmpeg ended with ${code}`))));

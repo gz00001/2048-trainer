@@ -65,22 +65,22 @@ test("a kept game can be checked through a link to this folder", { skip: process
 /** Makes a video of a kept game and looks at some of its pictures: do they show the board of that moment? */
 function checkVideo(dir: string) {
   if (spawnSync("ffmpeg", ["-version"]).status !== 0) return;
-  const made = spawnSync(process.execPath, [join(root, "official", "video.ts"), original, dir, "--fps", "15", "--speed", "90", "--hold", "0.5", "--work", work], { encoding: "utf8", timeout: 100_000 });
+  const made = spawnSync(process.execPath, [join(root, "official", "video.ts"), original, dir, "--fps", "10", "--speed", "160", "--hold", "0.5", "--work", work], { encoding: "utf8", timeout: 150_000 });
   assert.equal(made.status, 0, made.stderr);
   const file = join(dir, "game.mp4"), boards = readFileSync(join(dir, "moves.txt"), "utf8").trim().split("\n").map((line) => tiles(line.slice(0, 16)));
-  const pictures = lengthOf(boards.length, 15, 90, 0.5);
+  const pictures = lengthOf(boards.length, 10, 160, 0.5);
   const about = execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_name,width,height,r_frame_rate,nb_frames", "-of", "csv=p=0", file], { encoding: "utf8" }).trim();
-  assert.equal(about, `h264,1920,1080,15/1,${pictures}`);
+  assert.equal(about, `h264,3840,2160,10/1,${pictures}`);
   // the colour of an empty cell, of a 2 to a 2048, and of everything after it; any two of them are 17 apart or more
   const COLOURS = [[205, 193, 180], [238, 228, 218], [237, 224, 200], [242, 177, 121], [245, 149, 99], [246, 124, 95], [246, 94, 59], [237, 207, 114], [237, 204, 97], [237, 200, 80], [237, 197, 63], [237, 194, 46], [60, 58, 50]];
-  const look = [0, 1, 2, 3, 4, 5].map((i) => Math.floor((i * (pictures - 10)) / 5)); // before the last board, which moves.txt doesn't have
-  const size = 1920 * 1080 * 3, seen = execFileSync("ffmpeg", ["-v", "error", "-i", file, "-vf", `select=${look.map((n) => `eq(n\\,${n})`).join("+")},scale=flags=accurate_rnd+full_chroma_int,format=rgb24`, "-fps_mode", "passthrough", "-f", "rawvideo", "-"], { maxBuffer: size * 7 });
+  const look = [0, 1, 2, 3, 4, 5].map((i) => Math.floor((i * (pictures - 8)) / 5)); // before the last board, which moves.txt doesn't have
+  const size = 3840 * 2160 * 3, seen = execFileSync("ffmpeg", ["-v", "error", "-i", file, "-vf", `select=${look.map((n) => `eq(n\\,${n})`).join("+")},scale=flags=accurate_rnd+full_chroma_int,format=rgb24`, "-fps_mode", "passthrough", "-f", "rawvideo", "-"], { maxBuffer: size * 7 });
   assert.equal(seen.length, size * look.length);
   look.forEach((n, i) => {
-    const { move, part } = momentOf(n, boards.length, 15, 90);
+    const { move, part } = momentOf(n, boards.length, 10, 160);
     assert.ok(part === 0 || part === 1, "at this speed no picture is in the middle of a slide");
     boards[move + part].forEach((tile, cell) => { // just above its number; the yellow ones light up what is beside them a little
-      const at = size * i + 3 * (1920 * Math.round(382 + 177.6 * (cell >> 2)) + Math.round(693 + 177.6 * (cell % 4)));
+      const at = size * i + 3 * (3840 * (762 + 354 * (cell >> 2)) + 1388 + 354 * (cell % 4));
       const right = COLOURS[tile ? Math.min(Math.log2(tile), 12) : 0], off = Math.hypot(...right.map((part, k) => part - seen[at + k]));
       assert.ok(off < 14, `picture ${n}, move ${move}: cell ${cell} should be a ${tile} and is ${off} off`);
     });
