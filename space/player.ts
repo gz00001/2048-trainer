@@ -1,18 +1,19 @@
 /**
- * The bot, as in native/bot.c, for a web page: the endgame tables where they know a board, and otherwise the network,
- * looking at every tile that can come next.
+ * The bot, as in native/bot.c, for a web page: the endgame tables where they know a board, the network for the road to
+ * a 32768 once it is on its way there (road.ts), and otherwise the general network, looking at every tile that can come
+ * next.
  *
  * A board is 16 numbers from the top left on: 0 is empty, 1 is a 2, 16 is a 65536. Moves are 0 up, 1 right, 2 down and
  * 3 left.
  */
 import { Table } from "./endgame.ts";
 import { Network, turned } from "./network.ts";
+import { GOAL, type Road } from "./road.ts";
 
 const HALVE_FROM = 14; // a 16384
 const FOLLOW = 0.1; // the least chance at which the tables' move is worth making
+const OPTIMISM = 0.7; // what the network for the road to a 32768 hopes for, against what the tables know
 const WON = 1e9; // a second 65536 beside the first
-/** instead of a move: this board needs a table that is still being worked out */
-export const WAIT = -2;
 
 /** the cells of every row and column, in the order in which their tiles arrive, for each move */
 const LANES = new Uint8Array(64);
@@ -77,10 +78,8 @@ const boards = (n: number) => Array.from({ length: n }, () => new Uint8Array(16)
 export class Player {
   readonly network = new Network();
   readonly tables: Table[] = [];
-  /** the T of each table that is still being worked out: where one is needed, the bot waits for it */
-  awaited: number[] = [];
-  /** the one that the last board needed */
-  needed = 0;
+  /** the network for the road to a 32768, once it is there */
+  road: Road | undefined;
   /** did the last move come from a table? */
   byTable = false;
 
@@ -92,13 +91,17 @@ export class Player {
   private readonly small = new Uint8Array(16);
   private readonly smallAfter = new Uint8Array(16);
 
-  /** How many of the network's sets it takes for a board, and for those that the next two moves can lead to. */
-  static setsFor(b: Uint8Array): number {
-    const top = largest(b) + 2;
-    return top < 12 ? 1 : top < 13 ? 2 : 3;
+  /** How much of what the bot has learned is there: the network's three sets, and then the one for the road. */
+  get parts(): number {
+    return this.network.sets + (this.road ? 1 : 0);
+  }
+  /** How many of these parts it takes for a board, and for those that the next two moves can lead to. */
+  static partsFor(b: Uint8Array): number {
+    const top = largest(b);
+    return top < 10 ? 1 : top < 11 ? 2 : top === GOAL - 1 ? 4 : 3;
   }
 
-  /** The move for a board, -1 if there is none, or WAIT. */
+  /** The move for a board, or -1 if there is none. */
   choose(b: Uint8Array): number {
     const { after, points } = this;
     let wall = -1, walls = 0, some = false;
@@ -112,13 +115,13 @@ export class Player {
       for (let d = 0; d < 4; d++) if (points[d]! >= 0 && (best < 0 || points[d]! > points[best]!)) best = d;
       return best;
     }
-    const known = this.tableMove(b, wall);
-    if (known === WAIT) return WAIT;
+    const along = this.road && largest(b) === GOAL - 1 ? this.road.choose(b, this.tables) : -1;
+    const known = this.tableMove(b, wall, along < 0 ? FOLLOW : Math.max(OPTIMISM * this.road!.chance, Number.MIN_VALUE));
     if (known >= 0) {
       this.byTable = true;
       return known;
     }
-    return this.networkMove(b, wall);
+    return along < 0 ? this.networkMove(b, wall) : along;
   }
   private allowed(d: number, wall: number): boolean {
     return this.points[d]! >= 0 && (wall < 0 || this.after[d]![wall]! >= 16);
@@ -174,9 +177,10 @@ export class Player {
 
   /**
    * The best move by the tables, or -1: to a board with the six largest tiles in place in one of its turns, all
-   * different, and the smallest where another can get to it. Or away from one, if the next move can put them back.
+   * different, and the smallest where another can get to it. Or away from one, if the next move can put them back. Its
+   * chance has to be at least `least`.
    */
-  private tableMove(b: Uint8Array, wall: number): number {
+  private tableMove(b: Uint8Array, wall: number, least: number): number {
     const count = new Uint8Array(18);
     let v = 16, n = 0, big = 0;
     for (let k = 0; k < 16; k++) count[b[k]!]!++;
@@ -186,7 +190,7 @@ export class Player {
         big |= 1 << v;
       }
     const T = v + 1, table = n === 6 ? this.tables.find((table) => table.T === T) : undefined;
-    if (!table && !(n === 6 && this.awaited.includes(T))) return -1;
+    if (!table) return -1;
     let best = -1, chance = 0;
     for (let turn = 0; turn < 8; turn++) {
       const now = inPlace(b, turn, T, big);
@@ -194,11 +198,7 @@ export class Player {
         if (!this.allowed(d, wall)) continue;
         const a = this.after[d]!;
         let c = 0;
-        if (!table) {
-          if (!now && !inPlace(a, turn, T, big)) continue;
-          this.needed = T;
-          return WAIT;
-        } else if (inPlace(a, turn, T, big)) c = table.chance(packed(a, turn, 0), packed(a, turn, 8));
+        if (inPlace(a, turn, T, big)) c = table.chance(packed(a, turn, 0), packed(a, turn, 8));
         else if (now) {
           // the large tiles become stand-ins before the move, so that another T made by it isn't taken for one of the six
           const standIns = b.slice(), shifted = new Uint8Array(16);
@@ -206,7 +206,7 @@ export class Player {
           move(standIns, d, shifted);
           c = table.trip(packed(shifted, turn, 0), packed(shifted, turn, 8));
         }
-        if (c >= FOLLOW && c > chance) {
+        if (c >= least && c > chance) {
           chance = c;
           best = d;
         }

@@ -19,7 +19,7 @@ export const PIECES = [2, 2, 3];
 /** the weights are whole numbers of this */
 export const STEP = 8;
 
-const LARGE = [
+export const LARGE = [
   [0, 1, 2, 3, 4, 5],
   [4, 5, 6, 7, 8, 9],
   [0, 1, 2, 4, 5, 6],
@@ -29,7 +29,7 @@ const LARGE = [
   [0, 1, 5, 6, 7, 10],
   [1, 2, 3, 5, 6, 9],
 ];
-const SMALL = [
+export const SMALL = [
   [0, 1, 2, 3],
   [4, 5, 6, 7],
   [0, 1, 4, 5],
@@ -47,9 +47,35 @@ export function turned(k: number, turn: number): number {
   return turn & 4 ? 4 * column + row : 4 * row + column;
 }
 const spread = (patterns: number[][]) => Uint8Array.from(patterns.flatMap((cells) => [0, 1, 2, 3, 4, 5, 6, 7].flatMap((turn) => cells.map((k) => turned(k, turn)))));
-const LARGE_CELLS = spread(LARGE), SMALL_CELLS = spread(SMALL);
+export const LARGE_CELLS = spread(LARGE), SMALL_CELLS = spread(SMALL);
 
 const NEVER = -32768; // nobody has learned this weight yet
+
+/** Fills in the learned weights from what pack.ts wrote, from byte `from` on. The others stay as they are. */
+export function unpack(data: ArrayBuffer, from: number, all: Int16Array): void {
+  const view = new DataView(data), nruns = view.getUint32(from, true), n = view.getUint32(from + 4, true);
+  const runs = new Uint8Array(data, from + 8, nruns), codes = new Int8Array(data, from + 8 + nruns, n);
+  let at = 0, next = 0, wide = from + 8 + nruns + n, learned = false;
+  for (let i = 0; i < nruns; learned = !learned) {
+    let length = 0, scale = 1, byte;
+    do {
+      byte = runs[i++]!;
+      length += (byte & 127) * scale;
+      scale *= 128;
+    } while (byte & 128);
+    if (learned)
+      for (const end = at + length; at < end; at++) {
+        const code = codes[next++]!;
+        if (code !== -128) all[at] = code;
+        else {
+          all[at] = view.getInt16(wide, true);
+          wide += 2;
+        }
+      }
+    else at += length;
+  }
+  if (at !== all.length || next !== n || wide !== data.byteLength) throw new Error("the network's file is damaged");
+}
 
 export class Network {
   private large: Int16Array[] = [];
@@ -62,30 +88,9 @@ export class Network {
 
   /** The next set, as pack.ts packed it, unzipped. */
   add(data: ArrayBuffer): void {
-    const s = this.sets, view = new DataView(data), size = setSize(s);
-    const nruns = view.getUint32(0, true), n = view.getUint32(4, true);
-    const runs = new Uint8Array(data, 8, nruns), codes = new Int8Array(data, 8 + nruns, n);
+    const s = this.sets, size = setSize(s);
     const all = new Int16Array(size + SMALL_AT).fill(s ? NEVER : 0);
-    let at = 0, next = 0, wide = 8 + nruns + n, learned = false;
-    for (let i = 0; i < nruns; learned = !learned) {
-      let length = 0, scale = 1, byte;
-      do {
-        byte = runs[i++]!;
-        length += (byte & 127) * scale;
-        scale *= 128;
-      } while (byte & 128);
-      if (learned)
-        for (const end = at + length; at < end; at++) {
-          const code = codes[next++]!;
-          if (code !== -128) all[at] = code;
-          else {
-            all[at] = view.getInt16(wide, true);
-            wide += 2;
-          }
-        }
-      else at += length;
-    }
-    if (at !== all.length || next !== n || wide !== data.byteLength) throw new Error("the network's file is damaged");
+    unpack(data, 0, all);
     this.large.push(all.subarray(0, size));
     this.small.push(all.subarray(size));
   }

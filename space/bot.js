@@ -34,23 +34,22 @@
   var moving = false; // a move of the bot, not of the visitor
   var moves = 0; // for the tests
   var loading = null, trouble = null;
-  var waiting = 0; // which of the endgame tables the bot can't go on without
-  var shares = null; // how much there is of each table that is being worked out
+  var share = null; // how much there is of the endgame table, while it is being worked out
+  var maker; // of that table
 
   /*
-   * The endgame tables: for the last 512 before a 32768 (9), which takes 330 MB, and for the last 256 before a 16384
-   * (8), half of that. A phone gets by with the first. If the page didn't survive that the last time, there are none.
+   * The endgame table, for the last 512 before a 32768, takes 330 MB. It helps a little, so only computers with enough
+   * memory make it, and not if the page didn't survive that the last time.
    */
-  function tablesToMake() {
+  function hasRoom() {
     var memory = navigator.deviceMemory; // in GB, 8 at most. Not every browser says.
-    if (memory < 4 || note() === "making") return [];
-    return window.matchMedia("(pointer: fine)").matches && !(memory < 8) ? [9, 8] : [9];
+    return window.matchMedia("(pointer: fine)").matches && !(memory < 8) && note() !== "making";
   }
   /** a word that outlives a crash of the page, but not its tab */
   function note(word) {
     try {
-      if (word !== undefined) sessionStorage.setItem("bot-tables", word);
-      return sessionStorage.getItem("bot-tables");
+      if (word !== undefined) sessionStorage.setItem("bot-table", word);
+      return sessionStorage.getItem("bot-table");
     } catch (error) {
       return null;
     }
@@ -59,41 +58,37 @@
   function think() {
     var board = boardNow();
     if (game.over || asked === board || (answer && answer.board === board)) return;
-    if (asked && !waiting) return; // one at a time
-    if (waiting) waiting = 0, say(); // for a board that has changed since
-    if (shares === null && /[b-g]/.test(board)) workOutTables(); // from a 2048 on
+    if (asked) return; // one at a time
+    if (maker === undefined && /[b-g]/.test(board)) workOutTable(); // from a 2048 on
     asked = board;
     worker.postMessage({ board: board });
   }
 
-  function workOutTables() {
-    var making = tablesToMake();
-    shares = {};
-    if (!making.length) return;
+  function workOutTable() {
+    maker = null;
+    if (!hasRoom()) return;
     note("making");
     window.addEventListener("pagehide", function () { note(""); });
-    worker.postMessage({ awaited: making });
-    making.forEach(function (T) {
-      var maker = new Worker("bot/tables.js");
-      shares[T] = 0;
-      maker.onmessage = function (event) {
-        if ("share" in event.data) shares[T] = event.data.share;
-        else end(event.data);
-        say();
-      };
-      maker.onerror = function () { end(null); say(); }; // no room for it: the bot plays without
-      maker.postMessage(T);
-      function end(table) {
-        maker.terminate();
-        delete shares[T];
-        if (table) worker.postMessage(table, [table.places.buffer]);
-        else worker.postMessage({ awaited: Object.keys(shares).map(Number) });
-        if (!Object.keys(shares).length) note("");
+    maker = new Worker("bot/tables.js");
+    share = 0;
+    maker.onmessage = function (event) {
+      if ("share" in event.data) share = event.data.share;
+      else {
+        worker.postMessage(event.data, [event.data.places.buffer]);
+        end();
       }
-    });
+      say();
+    };
+    maker.onerror = function () { end(); say(); }; // no room for it: the bot plays without
+    maker.postMessage(9);
+    function end() {
+      maker.terminate();
+      share = null;
+      note("");
+    }
   }
-  function percent(share) {
-    return Math.floor(100 * share) + "%";
+  function percent(part) {
+    return Math.floor(100 * part) + "%";
   }
 
   /** A 2048 is only the start. The game's "You win!" isn't drawn if the bot made it. */
@@ -123,9 +118,8 @@
     if ("move" in data) {
       asked = null;
       answer = data;
-      if (loading !== null || trouble || waiting) {
+      if (loading !== null || trouble) {
         loading = trouble = null;
-        waiting = 0;
         due = 0;
         say();
       }
@@ -134,7 +128,6 @@
     }
     if ("loading" in data) loading = data.loading, trouble = null;
     if ("trouble" in data) trouble = data.trouble;
-    if ("waiting" in data) waiting = data.waiting;
     say();
   }
 
@@ -175,11 +168,9 @@
     if (trouble === "browser") text = "This browser is too old for the bot, but you can play yourself.";
     else if (playing && trouble) text = "The download failed. Trying again.";
     else if (playing && loading !== null) text = "Loading what the bot has learned: " + percent(loading);
-    else if (playing && waiting) text = "The next big merge is the hard part. The bot is working out its endgame first: " + percent(shares[waiting] || 0);
     else if (playing) {
       text = "The bot is playing. Press an arrow key or swipe to take over.";
-      var made = Object.keys(shares || {}).map(function (T) { return shares[T]; });
-      if (made.length) text += " It’s also working out its endgames: " + percent(Math.min.apply(null, made));
+      if (share !== null) text += " It’s also working out its endgame: " + percent(share);
     }
     line.textContent = text;
     button.textContent = playing ? "Pause the bot" : "Let the bot play";

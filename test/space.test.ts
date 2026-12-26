@@ -11,7 +11,8 @@ import vm from "node:vm";
 import { move as moveInCore } from "../src/core/board.ts";
 import { Table } from "../space/endgame.ts";
 import { PIECES } from "../space/network.ts";
-import { Player, WAIT, largest, move } from "../space/player.ts";
+import { Player, largest, move } from "../space/player.ts";
+import { FROM, GOAL, LONGEST, ROAD_PIECES, Road, roadSize } from "../space/road.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const original = process.env.ORIGINAL_2048 ?? join(homedir(), "trainer-2048", "official");
@@ -101,8 +102,8 @@ test("the player makes the move that the tables like best, in every turn of the 
   player.tables.push(table);
   // 128 and 128 side by side at the end: right or left makes a 256, though it takes the six out of place for a moment
   const board = [13, 12, 11, 10, 9, 8, 7, 7, 1, 2, 1, 2, 2, 1, 2, 1];
-  const after = new Uint8Array(16), waiting = new Player();
-  read(waiting, nothing());
+  const after = new Uint8Array(16), without = new Player();
+  read(without, nothing());
   for (let turn = 0; turn < 8; turn++) {
     const b = new Uint8Array(16);
     for (let k = 0; k < 16; k++) {
@@ -115,21 +116,16 @@ test("the player makes the move that the tables like best, in every turn of the 
     assert.ok(player.byTable, `turn ${turn}`);
     move(b, d, after);
     assert.equal(after.filter((tile) => tile === 8).length, 2, `turn ${turn}: ${d}`);
-
-    // without the table the network plays. While the table is being worked out, the player waits for it, but for no other
-    waiting.awaited = [8, 9];
-    assert.deepEqual([waiting.choose(b), waiting.needed], [WAIT, 8]);
-    waiting.awaited = [9];
-    assert.ok(waiting.choose(b) >= 0 && !waiting.byTable);
+    // without the table the network plays
+    assert.ok(without.choose(b) >= 0 && !without.byTable);
   }
-  waiting.awaited = [8, 9];
-  assert.ok(waiting.choose(Uint8Array.from([13, 12, 11, 10, 9, 8, 6, 5, 1, 2, 1, 2, 0, 0, 0, 0].reverse())) === WAIT);
-  assert.ok(waiting.choose(Uint8Array.from([13, 1, 12, 2, 11, 5, 10, 6, 1, 9, 1, 8, 0, 0, 0, 0])) >= 0); // not in place
 });
 
 /** gives a player the network that pack.ts put in a folder */
 function read(player: Player, folder: string) {
-  PIECES.forEach((n, s) => player.network.add(new Uint8Array(gunzipSync(Buffer.concat(Array.from({ length: n }, (_, i) => readFileSync(join(folder, `network-${s}-${i}.bin`)))))).buffer));
+  const unzipped = (name: string, pieces: number) => new Uint8Array(gunzipSync(Buffer.concat(Array.from({ length: pieces }, (_, i) => readFileSync(join(folder, `${name}-${i}.bin`)))))).buffer;
+  PIECES.forEach((n, s) => player.network.add(unzipped(`network-${s}`, n)));
+  if (existsSync(join(folder, "road-0.bin"))) player.road = new Road(unzipped("road", ROAD_PIECES));
 }
 
 let packedNothing = "";
@@ -141,7 +137,13 @@ function nothing(): string {
   [0, 12, 13, 14, 15].forEach((from, i) => head.writeInt32LE(from, 12 + 4 * i));
   head.writeUInt32LE(0xffffffff, 72);
   writeFileSync(join(work, "nothing.net"), head);
-  execFileSync(process.execPath, ["--experimental-strip-types", "--no-warnings", join(root, "space", "pack.ts"), join(work, "nothing.net"), join(work, "nothing")]);
+  // and the one for the road to a 32768, whose chances are all half of 0.02
+  const road = Buffer.alloc(68, 0);
+  [0x32414f52, GOAL, 0, 1].forEach((n, i) => road.writeUInt32LE(n, 4 * i));
+  for (let w = 1; w <= LONGEST; w++) road.writeUInt32LE(road.readUInt32LE(8) + roadSize(w), 8);
+  for (let w = 0; w < 13; w++) road.writeFloatLE(0.02, 16 + 4 * w);
+  writeFileSync(join(work, "nothing.road"), road);
+  for (const [script, file] of [["pack.ts", "nothing.net"], ["pack-road.ts", "nothing.road"]] as const) execFileSync(process.execPath, ["--experimental-strip-types", "--no-warnings", join(root, "space", script), join(work, file), join(work, "nothing")]);
   return (packedNothing = join(work, "nothing"));
 }
 
@@ -149,7 +151,7 @@ function nothing(): string {
 function open(page: string, download: (file: string) => Response, { fine = true, memory = 8 as number | undefined, note = null as string | null } = {}) {
   const element = () => ({ style: {}, classList: { add() {}, remove() {}, toggle() {} }, on: {} as Record<string, () => void>, addEventListener(name: string, f: () => void) { this.on[name] = f; }, textContent: "", value: "2", max: 0 });
   const parts: Record<string, ReturnType<typeof element>> = {}, asked: string[] = [], quiet: string[] = [], workers: string[] = [];
-  const makers: Record<number, Worker> = {}, stored: Record<string, string> = note === null ? {} : { "bot-tables": note };
+  const makers: Record<number, Worker> = {}, stored: Record<string, string> = note === null ? {} : { "bot-table": note };
   let now = 0, frames: ((now: number) => void)[] = [];
   /** the bot's worker, with the real script. For one that makes a table, the test says what it does. */
   class Worker {
@@ -213,23 +215,23 @@ test("the bot plays the original on the web page, and the visitor can take over"
 
   visitor.parts["bot-speed"]!.value = "5"; // 200 moves a second
   visitor.parts["bot-speed"]!.on.input!();
-  let over = 0;
+  let over = 0, won = false;
   const end = visitor.game.actuate;
-  visitor.game.actuate = function () { if (this.over) over++; end.call(this); };
+  visitor.game.actuate = function () { if (this.over) over++; won ||= this.won; end.call(this); };
   await until("several games", () => over >= 3 && visitor.moves() >= 1500);
   assert.ok(visitor.game.actuator.drawn > 100);
-  assert.deepEqual(visitor.workers, ["bot/worker.js"]); // no game got to a 2048, and the tables have to wait for that
+  assert.deepEqual(visitor.workers, ["bot/worker.js", "bot/tables.js"].slice(0, won ? 2 : 1)); // the table has to wait for a 2048
 
-  // a 2048: the bot plays on, the game never says "You win!", and the tables are worked out
+  // a 2048: the bot plays on, the game never says "You win!", and the endgame table is worked out
   await until("a new game", () => !visitor.game.over);
   visitor.game.grid.eachCell((_x: number, _y: number, tile: { value: number } | null) => { if (tile) tile.value = 1024; });
   await until("a 2048", () => visitor.game.won);
   assert.equal(visitor.game.keepPlaying, true);
   await until("playing on", () => visitor.moves() % 10 === 0);
   assert.equal(visitor.game.actuator.wins, 0);
-  assert.deepEqual(visitor.workers, ["bot/worker.js", "bot/tables.js", "bot/tables.js"]);
-  assert.deepEqual(Object.keys(visitor.makers), ["8", "9"]);
-  assert.equal(visitor.stored["bot-tables"], "making");
+  assert.deepEqual(visitor.workers, ["bot/worker.js", "bot/tables.js"]);
+  assert.deepEqual(Object.keys(visitor.makers), ["9"]);
+  assert.equal(visitor.stored["bot-table"], "making");
   assert.deepEqual(visitor.asked.slice(0, 4), ["/bot/network-0-0.bin", "/bot/network-0-1.bin", "/bot/network-0-0.bin", "/bot/network-0-1.bin"]);
 
   // the visitor takes over, and hands the game back
@@ -243,45 +245,39 @@ test("the bot plays the original on the web page, and the visitor can take over"
   visitor.parts["bot-button"]!.on.click!();
   await until("carrying on", () => visitor.moves() >= moves + 200);
 
-  // the last 512 before a 32768: the bot waits for that table and says how far it is, and the visitor can still play
-  const put = (tiles: number[]) => tiles.forEach((tile, k) => {
+  // on the way to a 32768 the bot needs the network for that. It is loaded once
+  const put = (who: typeof visitor, tiles: number[]) => tiles.forEach((tile, k) => {
     const at = { x: k & 3, y: k >> 2 };
-    visitor.game.grid.cells[at.x][at.y] = tile ? vm.runInContext(`new Tile({ x: ${at.x}, y: ${at.y} }, ${2 ** tile})`, visitor.context) : null;
+    who.game.grid.cells[at.x][at.y] = tile ? vm.runInContext(`new Tile({ x: ${at.x}, y: ${at.y} }, ${2 ** tile})`, who.context) : null;
   });
   const nearly = [14, 13, 12, 11, 10, 9, 8, 7, 1, 2, 0, 0, 0, 0, 0, 0];
+  const roads = () => visitor.asked.filter((file) => file === "/bot/road-0.bin").length;
   await until("a new game", () => !visitor.game.over);
-  visitor.makers[9]!.onmessage({ data: { share: 0.43 } });
-  put(nearly);
-  await until("waiting", () => /working out its endgame first: 43%/.test(line()));
+  assert.equal(roads(), 0);
+  put(visitor, nearly);
   const stopped = visitor.moves();
-  for (let n = 0; n < 100; n++) { visitor.frame(); await new Promise((done) => setImmediate(done)); }
-  assert.equal(visitor.moves(), stopped);
-  visitor.game.inputManager.emit("move", 2);
-  assert.match(line(), /your turn/);
-  visitor.parts["bot-button"]!.on.click!();
-  put(nearly);
-  await until("waiting again", () => /endgame first: 43%/.test(line()));
+  await until("playing on", () => visitor.moves() > stopped + 5);
+  assert.equal(roads(), 1);
+
+  // meanwhile the page says how far the table is, and then plays with it
+  visitor.makers[9]!.onmessage({ data: { share: 0.43 } });
+  assert.match(line(), /The bot is playing.*working out its endgame: 43%/);
   const table = new Table(9, new Uint32Array(9000));
   visitor.makers[9]!.onmessage({ data: { T: 9, places: table.places } });
-  await until("playing on with the table", () => visitor.moves() > stopped + 5);
-  assert.doesNotMatch(line(), /first/);
-  // there was no room for the other one: the bot plays without it
-  await until("a new game", () => !visitor.game.over);
-  put(nearly.map((tile) => tile && Math.max(tile - 1, 1)));
-  await until("waiting for the other", () => /endgame first: 0%/.test(line()));
-  const before = visitor.moves();
-  visitor.makers[8]!.onerror();
-  await until("playing on without", () => visitor.moves() > before + 5);
-  assert.equal(visitor.stored["bot-tables"], "");
   assert.doesNotMatch(line(), /endgame/);
+  assert.equal(visitor.stored["bot-table"], "");
+  const before = visitor.moves();
+  await until("playing on with the table", () => visitor.moves() > before + 5);
 
-  // a phone makes only the more important one, and none if the page didn't survive it the last time
-  for (const [kind, tables] of [[{ fine: false, memory: undefined }, ["9"]], [{ fine: false, memory: 2 }, []], [{ memory: 4 }, ["9"]], [{ note: "making" }, []]] as const) {
-    const other = open(page, (file) => new Response(readFileSync(file)), kind);
-    other.game.grid.eachCell((_x: number, _y: number, tile: { value: number } | null) => { if (tile) tile.value = 2048; });
+  // a phone, a computer with little memory, and one where the page crashed the last time play without the table. And if
+  // the network for the road can't be loaded, the bot plays without that too
+  for (const kind of [{ fine: false, memory: undefined }, { memory: 4 }, { note: "making" }]) {
+    const other = open(page, (file) => (/road/.test(file) ? new Response("", { status: 404 }) : new Response(readFileSync(file))), kind);
+    put(other, nearly);
     for (const end = Date.now() + 30_000; other.moves() < 3 && Date.now() < end; await new Promise((done) => setImmediate(done))) other.frame();
-    assert.ok(other.moves() >= 3);
-    assert.deepEqual(Object.keys(other.makers), tables, JSON.stringify(kind));
+    assert.ok(other.moves() >= 3, other.parts["bot-line"]!.textContent);
+    assert.deepEqual(other.workers, ["bot/worker.js"], JSON.stringify(kind));
+    assert.equal(other.asked.filter((file) => file === "/bot/road-0.bin").length, 1);
   }
 });
 
@@ -315,24 +311,30 @@ test("the small network makes the same moves as the program in C", { skip: nativ
   file.writeBigUInt64LE(sum, at + 4);
   writeFileSync(net, file);
   execFileSync(process.execPath, ["--experimental-strip-types", "--no-warnings", join(root, "space", "pack.ts"), net, join(work, "small")]);
+  // and one for the road to a 32768, which starts from what the first one knows
+  const road = join(work, "32768.road"), roadStarts = join(work, "road.txt");
+  writeFileSync(roadStarts, Array.from({ length: 400 }, (_, i) => `edcb${"0".repeat(i % 7)}1${"0".repeat(i % 5)}`.padEnd(16, "0")).join("\n") + "\n");
+  execFileSync(compile("chain"), [road, "--goal", "15", "--starts", roadStarts, "--from", String(FROM), "--tables", "0", "--teacher", net, "--minutes", "0.3", "--every", "8", "--head-start", "0.2"]);
+  execFileSync(process.execPath, ["--experimental-strip-types", "--no-warnings", join(root, "space", "pack-road.ts"), road, join(work, "small")]);
   const player = new Player();
   read(player, join(work, "small"));
 
-  let same = 0, all = 0, top = 0;
+  let same = 0, all = 0, top = 0, along = 0;
   const bot = compile("bot");
-  for (const start of ["", "1".padStart(16, "0"), "edca100000000000", "dcb9000000000012"]) {
+  for (const start of ["", "1".padStart(16, "0"), "dcb9000000000012", "edca100000000000", "edcb000000000100", "bcde010000000000", "e000d000c0001b00"]) {
     const starts = join(work, "start.txt");
     writeFileSync(starts, start + "\n");
-    const { stderr } = spawnSync(bot, [net, "--games", "1", "--tables", "0", ...(start ? ["--start", starts] : [])], { encoding: "utf8", env: { ...process.env, TRACE: "1" }, maxBuffer: 1 << 28 });
+    const { stderr } = spawnSync(bot, [net, "--road", road, "--games", "1", "--tables", "0", ...(start ? ["--start", starts] : [])], { encoding: "utf8", env: { ...process.env, TRACE: "1" }, maxBuffer: 1 << 28 });
     // every line has a move and the board after it, bottom right first
     const lines = [...stderr.matchAll(/^ *\d+ ([urdl]) .*?([0-9a-g]{16})$/gm)];
     for (let i = 1; i < lines.length; i++) {
       const board = Uint8Array.from({ length: 16 }, (_, k) => parseInt(lines[i - 1]![2]![15 - k]!, 17));
       top = Math.max(top, largest(board));
       all++;
+      along += +(largest(board) === 14 && player.road!.choose(board, []) >= 0);
       same += +("urdl"[player.choose(board)] === lines[i]![1]);
     }
   }
-  assert.ok(all > 300 && top >= 14, `${all} moves, up to ${2 ** top}`);
+  assert.ok(all > 300 && top >= 14 && along > 100, `${all} moves, up to ${2 ** top}, ${along} on the road to a 32768`);
   assert.ok(same / all > 0.99, `${same} of ${all}`);
 });

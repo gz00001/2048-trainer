@@ -13,6 +13,9 @@
  * --minutes  how long to train. It reports every --every seconds (default 60) and saves to NET at the end, and after
  *            every --save minutes (default 30). A SIGTERM ends it early, and it saves then too
  * --test     no training: this many games for each length of the chain, looking --look tiles ahead (default 0)
+ * --settle   learning at full strength keeps overshooting: a network gets better on the whole, but one test can be a
+ *            quarter below the one before. So for this many minutes at the end it learns more and more gently, down to a
+ *            thirtieth. That starts as soon as a test is the best so far, up to as many minutes early (default 0: never)
  * --threads  default 4
  *
  * --teacher  a network of train.c. A new network starts from what this one knows, turned from points into chances: they
@@ -511,7 +514,7 @@ int main(int argc, char **argv)
 {
     const char *starts = NULL, *path = argv[1], *teacher = NULL;
     int goal = 16;
-    double minutes = 0, save_every = 30, gigabytes = 2;
+    double minutes = 0, save_every = 30, gigabytes = 2, settle_for = 0;
     const char *tables_path = NULL;
     int ask = 0;
     for (int i = 2; i + 1 < argc; i += 2) {
@@ -526,6 +529,7 @@ int main(int argc, char **argv)
         else if (!strcmp(k, "--look")) look = atoi(v);
         else if (!strcmp(k, "--threads")) threads = atoi(v);
         else if (!strcmp(k, "--alpha")) alpha = atof(v);
+        else if (!strcmp(k, "--settle")) settle_for = atof(v);
         else if (!strcmp(k, "--lambda")) lambda = atof(v);
         else if (!strcmp(k, "--five")) most_five = atoi(v);
         else if (!strcmp(k, "--tables")) gigabytes = atof(v);
@@ -580,7 +584,9 @@ int main(int argc, char **argv)
         if (read_net(teacher) < 1)
             return fprintf(stderr, "can't read %s\n", teacher), 1;
     }
-    double start = now(), saved = start;
+    double start = now(), saved = start, settles = -1; /* when it started to settle */
+    const float full = alpha;
+    float best = 0;
     struct sigaction act = {.sa_handler = end_now};
     sigaction(SIGTERM, &act, NULL);
     for (long total = 0; now() - start < minutes * 60 && !ending;) {
@@ -593,6 +599,8 @@ int main(int argc, char **argv)
                 munmap(cells, ncells * sizeof *cells);
         }
         double t0 = now();
+        if (settles >= 0)
+            alpha = full * powf(1 / 30.0f, fmin(1, (t0 - settles) / (settle_for * 60)));
         stopping = false;
         on_all(practise, t);
         while (now() - t0 < every && now() - start < minutes * 60 && !ending && !(front > from && stage_moves[front] >= head_start * 1e6))
@@ -614,10 +622,17 @@ int main(int argc, char **argv)
                 printf("(%.0f)", 100.0 * k / s);
             printf("/%.2f%%", s ? 100 * e / s : 0);
         }
-        printf(" | test %.2f%%", 100 * test(2000));
+        const float score = test(2000);
+        printf(" | test %.2f%%", 100 * score);
         for (int w = from + 1; w <= longest(R); w++)
             printf(" %.0f", 100.0 * got[w] / ntest);
-        printf("\n");
+        printf(settles >= 0 ? ", settling (%.3f)\n" : "\n", alpha);
+        const double left = minutes * 60 - (now() - start), last = settle_for * 60;
+        if (settles < 0 && last > 0 && (left <= last || (left <= 2 * last && score > best))) {
+            settles = now();
+            minutes = (settles - start) / 60 + settle_for;
+        }
+        best = fmaxf(best, score);
         if (now() - saved > save_every * 60 || now() - start >= minutes * 60 || ending) {
             if (!write_road(R, path))
                 perror(path);

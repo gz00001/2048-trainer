@@ -84,12 +84,14 @@ Every big tile that has to stay put takes a cell away from building the next, an
 
 `space/` puts the bot on a web page that needs no server, for a [Hugging Face Space](https://huggingface.co/spaces/gz00001/2048). The original game runs with its own scripts and styles, the bot plays it in a worker beside the page, and the visitor can take over at any time.
 
-- **The network** is the one the Pi trained, in 51 MB instead of 505. A page doesn't need what the weights use to learn, nor the tables above an 8192, since larger tiles are halved anyway, and it can round every weight to a multiple of 8. The first 11 MB are enough to start, the rest is loaded once the tiles get that large.
-- **The endgame tables** are worked out in the browser, beside the game: the ones for the last step to a 16384 and to a 32768, 103 million boards in half a gigabyte. That takes two to four minutes and starts with the first 2048. If the game gets to one of these steps earlier, the bot waits for its table: from a fresh 16384 it makes a 32768 in 25% of 400 games with the tables, and in 3% without. Phones make only the table for the 32768, and with less than 4 GB of memory none.
-- **How strong it is:** with the same settings, the player in C makes a 16384 in 88% of 600 games and a 32768 in 26%. From 1,000 points before a 32768, the page's own code gets there in 51% of 5,472 games, which is as good as the player in C with those tables. With all of them it is 56%.
+- **The network** is the one the Pi trained, in 52 MB instead of 510. A page doesn't need what the weights use to learn, nor the tables above an 8192, since larger tiles are halved anyway, and it can round every weight to a multiple of 8. The first 11 MB are enough to start, the rest is loaded once the tiles get that large.
+- **From a 16384 to a 32768** it plays with the network for that road, in 10 MB, once four tiles of the chain are in place. That matters more than anything else: from a fresh 16384, it makes a 32768 in 38% of 150 games instead of 3% of 400.
+- **The endgame table** for the last 512 before a 32768 is worked out in the browser, beside the game: 69 million boards in 330 MB. That takes a few minutes and starts with the first 2048. It adds a little, so phones and computers with little memory do without it.
+- **How strong it is:** the page's own code makes a 16384 in 91% of 150 games and a 32768 in 40%, or 34% without the table.
 
 ```
 node --experimental-strip-types space/pack.ts DIR/best.net SMALL    # the network, small enough for a page
+node --experimental-strip-types space/pack-road.ts ROAD SMALL       # the one for the road to a 32768
 node space/make-page.mjs GAME SMALL PAGE                            # the original with the bot added: any web server will do
 ```
 

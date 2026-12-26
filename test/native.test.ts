@@ -39,7 +39,11 @@ test("a network for the road to one tile learns it, and what it learned survives
   // a 256 and a few small tiles, on the way to a 512
   writeFileSync(starts, Array.from({ length: 400 }, (_, i) => `8${"0".repeat(i % 7)}1${"0".repeat(i % 5)}2`.padEnd(16, "0")).join("\n") + "\n");
   const run = (...more: string[]) => execFileSync(program, [road, "--goal", "9", "--starts", starts, "--from", "1", "--tables", "0", ...more], { encoding: "utf8" });
-  const learned = [...run("--minutes", "0.2", "--every", "4", "--head-start", "0.2").matchAll(/test ([\d.]+)%/g)].map((m) => Number(m[1]));
+  const report = run("--minutes", "0.3", "--every", "3", "--head-start", "0.2", "--settle", "0.1");
+  const learned = [...report.matchAll(/test ([\d.]+)%/g)].map((m) => Number(m[1]));
+  // more and more gently at the end
+  const strength = [...report.matchAll(/settling \(([\d.]+)\)/g)].map((m) => Number(m[1]));
+  assert.ok(strength[0] === 1 && strength.length > 1 && strength.at(-1)! < 0.7, `it settled at ${strength.join(", ")}`);
   assert.ok(learned.at(-1)! > 90, `gets there in ${learned.join("%, ")}% of games`);
   const again = Number(/([\d.]+)% of 2000 games/.exec(run("--test", "2000"))![1]);
   assert.ok(Math.abs(again - learned.at(-1)!) < 0.01, `${again}% after reading it again, not ${learned.at(-1)}%`);
