@@ -29,7 +29,8 @@ test("the engine agrees with src/core, the network survives being saved, and the
 test("the player for the largest tiles halves boards and follows the endgame tables", opts, () => {
   const check = join(work, "check_bot");
   execFileSync("gcc", ["-O2", ...flags, "-o", check, join(src, "check_bot.c"), "-lpthread", "-lm"]);
-  assert.match(execFileSync(check, { cwd: work, encoding: "utf8" }), /all good/);
+  const run = spawnSync(check, { cwd: work, encoding: "utf8" });
+  assert.match(run.stdout, /all good/, run.stdout + run.stderr);
 });
 
 test("the trainer trains, reports, pauses, saves and carries on", opts, async () => {
@@ -108,7 +109,8 @@ test("the trainer trains, reports, pauses, saves and carries on", opts, async ()
   execFileSync("gcc", ["-O3", ...flags, "-o", play, join(src, "play.c"), "-lpthread", "-lm"]);
   const games = (...more: string[]) => Number(/average (\d+)/.exec(execFileSync(play, [copy, "--games", "40", "--threads", "2", ...more], { encoding: "utf8" }))![1]);
   assert.ok(Math.abs(games() - tested) <= 0.5, `it plays like the tested network: ${games()}, not ${tested}`);
-  assert.ok(games("--look", "1") > 1.3 * tested, "looking ahead should help");
+  const ahead = games("--look", "1");
+  assert.ok(ahead > 1.3 * tested, `looking ahead should help: ${ahead} against ${tested}`);
 
   // a damaged file: the best network takes over; both damaged: it doesn't start over by itself
   const damage = (path: string) => {
