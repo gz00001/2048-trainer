@@ -13,7 +13,7 @@ import { join } from "node:path";
 export const tiles = (text: string) => Array.from(text, (digit) => (digit === "0" ? 0 : 2 ** parseInt(digit, 32))).reverse();
 
 /** The four cells of a row or column, from the side that the tiles move to. */
-const LANE: Record<string, (lane: number, i: number) => number> = {
+export const LANE: Record<string, (lane: number, i: number) => number> = {
   u: (lane, i) => lane + 4 * i,
   d: (lane, i) => lane + 4 * (3 - i),
   l: (lane, i) => 4 * lane + i,

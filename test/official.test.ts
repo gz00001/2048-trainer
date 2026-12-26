@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { check, press, tiles } from "../official/proof.ts";
-import { pictures } from "../official/video.ts";
+import { lengthOf, momentOf, slides } from "../official/video.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const original = process.env.ORIGINAL_2048 ?? join(homedir(), "trainer-2048", "official");
@@ -65,34 +65,48 @@ test("a kept game can be checked through a link to this folder", { skip: process
 /** Makes a video of a kept game and looks at some of its pictures: do they show the board of that moment? */
 function checkVideo(dir: string) {
   if (spawnSync("ffmpeg", ["-version"]).status !== 0) return;
-  const made = spawnSync(process.execPath, [join(root, "official", "video.ts"), original, dir, "--fps", "4", "--hold", "0.5", "--work", work], { encoding: "utf8", timeout: 100_000 });
+  const made = spawnSync(process.execPath, [join(root, "official", "video.ts"), original, dir, "--fps", "15", "--speed", "90", "--hold", "0.5", "--work", work], { encoding: "utf8", timeout: 100_000 });
   assert.equal(made.status, 0, made.stderr);
-  const file = join(dir, "game.mp4"), { ms } = JSON.parse(readFileSync(join(dir, "times.json"), "utf8")), shown = pictures(ms, 4, 0.5);
+  const file = join(dir, "game.mp4"), boards = readFileSync(join(dir, "moves.txt"), "utf8").trim().split("\n").map((line) => tiles(line.slice(0, 16)));
+  const pictures = lengthOf(boards.length, 15, 90, 0.5);
   const about = execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_name,width,height,r_frame_rate,nb_frames", "-of", "csv=p=0", file], { encoding: "utf8" }).trim();
-  assert.equal(about, `h264,1920,1080,4/1,${shown.length}`);
+  assert.equal(about, `h264,1920,1080,15/1,${pictures}`);
   // the colour of an empty cell, of a 2 to a 2048, and of everything after it; any two of them are 17 apart or more
   const COLOURS = [[205, 193, 180], [238, 228, 218], [237, 224, 200], [242, 177, 121], [245, 149, 99], [246, 124, 95], [246, 94, 59], [237, 207, 114], [237, 204, 97], [237, 200, 80], [237, 197, 63], [237, 194, 46], [60, 58, 50]];
-  const boards = readFileSync(join(dir, "moves.txt"), "utf8").trim().split("\n").map((line) => tiles(line.slice(0, 16)));
-  const look = [0, 1, 2, 3, 4, 5].map((i) => Math.floor((i * (shown.length - 4)) / 5)); // before the last board, which moves.txt doesn't have
+  const look = [0, 1, 2, 3, 4, 5].map((i) => Math.floor((i * (pictures - 10)) / 5)); // before the last board, which moves.txt doesn't have
   const size = 1920 * 1080 * 3, seen = execFileSync("ffmpeg", ["-v", "error", "-i", file, "-vf", `select=${look.map((n) => `eq(n\\,${n})`).join("+")},scale=flags=accurate_rnd+full_chroma_int,format=rgb24`, "-fps_mode", "passthrough", "-f", "rawvideo", "-"], { maxBuffer: size * 7 });
   assert.equal(seen.length, size * look.length);
   look.forEach((n, i) => {
-    boards[shown[n]].forEach((tile, cell) => { // just above its number; the yellow ones light up what is beside them a little
+    const { move, part } = momentOf(n, boards.length, 15, 90);
+    assert.ok(part === 0 || part === 1, "at this speed no picture is in the middle of a slide");
+    boards[move + part].forEach((tile, cell) => { // just above its number; the yellow ones light up what is beside them a little
       const at = size * i + 3 * (1920 * Math.round(382 + 177.6 * (cell >> 2)) + Math.round(693 + 177.6 * (cell % 4)));
       const right = COLOURS[tile ? Math.min(Math.log2(tile), 12) : 0], off = Math.hypot(...right.map((part, k) => part - seen[at + k]));
-      assert.ok(off < 14, `picture ${n}, ${ms[shown[n]]} ms: cell ${cell} should be a ${tile} and is ${off} off`);
+      assert.ok(off < 14, `picture ${n}, move ${move}: cell ${cell} should be a ${tile} and is ${off} off`);
     });
   });
 }
 
-test("a video shows every board when it was there", () => {
-  // four boards, the last one after a wait; ten pictures a second, and the last one stays for 0.3 s
-  assert.deepEqual(pictures([5000, 5150, 5160, 5600], 10, 0.3), [0, 0, 2, 2, 2, 2, 3, 3, 3, 3]);
-  // a board is there from its own time on, and every picture is as long as the one before
-  assert.deepEqual(pictures([0, 100, 200], 10, 0), [0, 1, 2]);
-  assert.equal(pictures([0, 190_000], 60, 5).length, 195 * 60 + 1);
-  // a last board between two pictures is still seen
-  assert.deepEqual(pictures([0, 101], 10, 0), [0, 0, 1]);
+test("a video shows every move, and slides every tile to where it goes", () => {
+  // 10 moves a second in 60 pictures: a second of the first board, then 6 pictures for a move, and the last board stays
+  const shown = (picture: number, moves = 3) => { const { move, part } = momentOf(picture, moves, 60, 10); return [move, Math.round(part * 100) / 100]; };
+  assert.deepEqual([0, 59, 60].map((n) => shown(n)), [[0, 0], [0, 0], [0, 0]]);
+  assert.deepEqual([61, 62, 63, 64, 65, 66].map((n) => shown(n)), [[0, 0.16], [0, 0.5], [0, 0.84], [0, 1], [0, 1], [1, 0]]);
+  assert.deepEqual([77, 78, 500].map((n) => shown(n)), [[2, 1], [2, 1], [2, 1]]);
+  assert.equal(lengthOf(3, 60, 10, 5), 60 + 18 + 300);
+  for (const speed of [3, 7, 10, 25, 60]) { // no move is left out up to one for each picture
+    const moves = new Set(Array.from({ length: lengthOf(500, 60, speed, 1) }, (_, n) => momentOf(n, 500, 60, speed)).filter(({ part }) => part === 1 || part === 0).map(({ move, part }) => move + part));
+    assert.equal(moves.size, 501, `${speed} moves a second`);
+  }
+
+  const row = (...cells: number[]) => [...cells, ...Array(12).fill(0)];
+  assert.deepEqual(slides(row(2, 2, 2, 2), "l"), [{ tile: 2, from: 0, to: 0 }, { tile: 2, from: 1, to: 0 }, { tile: 2, from: 2, to: 1 }, { tile: 2, from: 3, to: 1 }]);
+  assert.deepEqual(slides(row(4, 0, 2, 2), "r"), [{ tile: 4, from: 0, to: 2 }, { tile: 2, from: 2, to: 3 }, { tile: 2, from: 3, to: 3 }]);
+  for (let n = 0; n < 2000; n++) { // where they stop, they make the board that the key makes
+    const board = Array.from({ length: 16 }, () => (Math.random() < 0.3 ? 0 : 2 ** (1 + Math.floor(Math.random() * 4)))), key = "urdl"[n % 4], made = Array<number>(16).fill(0);
+    for (const { tile, from, to } of slides(board, key)) assert.equal(board[from], tile), (made[to] += tile);
+    assert.deepEqual(made, press(board, key).after, `${board} ${key}`);
+  }
 });
 
 test("the fast copy of the game behaves like the original", { skip: can ? false : "needs 64-bit Arm Linux, gcc and the original" }, () => {
