@@ -236,6 +236,31 @@ static float size_of(const cell_t *c)
     memcpy(&x, &(u32){(u32)c->a << 16}, 4);
     return x;
 }
+/* best.net must become the best of the saved networks, also when a record in between was never saved */
+static void check_best(void)
+{
+    static const struct {
+        double avg;
+        int record;
+        bool saved, better;
+    } rounds[] = {{100, 1, true, true}, {300, 1, false, false}, {200, 0, true, true}, {150, 0, true, false}, {200, 0, true, false}, {250, 0, true, true}, {400, 1, true, true}};
+    static test_t some[8];
+    tests = some;
+    tests_made = 0;
+    OK(!beats_kept(), "nothing is tested yet");
+    for (int i = 0; i < 7; i++) {
+        tests[tests_made++] = (test_t){.avg = rounds[i].avg, .round = i, .best = rounds[i].record};
+        if (!rounds[i].saved)
+            continue;
+        OK(beats_kept() == rounds[i].better, "round %d: is it the best of the saved ones?", i);
+        if (rounds[i].better)
+            tests[i].best |= KEPT;
+        OK(!beats_kept(), "round %d, saved a second time", i);
+        OK((tests[i].best & RECORD) == rounds[i].record, "round %d: a record or not", i);
+    }
+    tests_made = 0;
+}
+
 static void check_files(void)
 {
     enum { N = 100000 };
@@ -368,6 +393,7 @@ int main(void)
     check_look_up();
     check_inheritance();
     check_learning();
+    check_best();
     check_files();
     check_progress();
     printf("all good\n");

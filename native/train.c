@@ -17,7 +17,7 @@
  * compares directly with the champion on the site.
  *
  * Everything runs in memory. Every --save-hours it writes all it has learned to DIR/latest.net, and also when it is
- * stopped (SIGTERM), and a restart carries on from there. DIR/best.net is the saved network with the best test so far.
+ * stopped (SIGTERM), and a restart carries on from there. DIR/best.net is the best of the networks it has saved.
  *
  * For a window or a script that watches it, the folder of --status also holds history.json (every test so far), and
  * an empty file put there asks for something:
@@ -265,7 +265,7 @@ static void add_test(text_t *t, const test_t *x)
     add(t, "{\"gen\":%d,\"at\":%lld,\"moves\":%lld,\"alpha\":%.6g,\"avg\":%.3f,\"err\":%.1f,\"site\":%.3f,\"reach\":{", x->round, (long long)x->at, (long long)x->moves, x->alpha, x->avg, x->err, x->site);
     for (int i = 0; i < TILES && (i < 4 || x->reach[i] > 0); i++)
         add(t, "%s\"%d\":%.6g", i ? "," : "", 1 << (FIRST_TILE + i), x->reach[i]);
-    add(t, "},\"best\":%s}", x->best ? "true" : "false");
+    add(t, "},\"best\":%s}", x->best & RECORD ? "true" : "false");
 }
 static void add_tests(text_t *t)
 {
@@ -280,7 +280,7 @@ static void add_tests(text_t *t)
 static const test_t *best_test(void)
 {
     for (int i = tests_made - 1; i >= 0; i--)
-        if (tests[i].best)
+        if (tests[i].best & RECORD)
             return &tests[i];
     return NULL;
 }
@@ -335,14 +335,19 @@ static void save(void)
     write_status();
     double start = seconds();
     u64 size = 0;
+    bool better = beats_kept();
+    if (better)
+        tests[tests_made - 1].best |= KEPT;
     bool ok = write_net(latest_file, &size);
-    const test_t *best = best_test();
-    if (ok && best && best == &tests[tests_made - 1]) {
+    if (ok && better) {
         char tmp[4200];
         snprintf(tmp, sizeof tmp, "%s.new", best_file);
         unlink(tmp);
         ok = link(latest_file, tmp) == 0 && rename(tmp, best_file) == 0; /* the same file under a second name */
     }
+    int error = errno;
+    if (!ok && better)
+        tests[tests_made - 1].best &= ~KEPT;
     if (ok) {
         static text_t t; /* for the window while the trainer isn't running */
         t.n = 0;
@@ -355,7 +360,7 @@ static void save(void)
         last_save = now_ms();
         say("saved everything it has learned: %.0f MB in %.1f s", size / 1e6, seconds() - start);
     } else {
-        snprintf(save_error, sizeof save_error, "%s", strerror(errno));
+        snprintf(save_error, sizeof save_error, "%s", strerror(error));
         last_save = now_ms() - (int64_t)((save_hours - 0.5) * 3600e3); /* again in half an hour */
         say("could not save: %s", save_error);
     }

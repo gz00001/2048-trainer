@@ -26,14 +26,28 @@ static const int STAGES[] = {0, 12, 13, 14, 15};
 typedef struct {
     int64_t at, moves; /* when, in ms since 1970, and after how many practice moves */
     double avg, err, site, alpha, reach[TILES];
-    int32_t round, best;
+    int32_t round, best; /* RECORD, KEPT, both or 0 */
 } test_t;
+#define RECORD 1 /* the best score so far */
+#define KEPT 2   /* best.net is the network that was saved after this test */
 
 /* what the file holds besides the weights */
 static test_t *tests;
 static int tests_made, round_now = 1;
 static int64_t moves, games;
 static double done_in_round;
+
+/* Is the network better than the one in best.net, going by the last test of each? Not the same as a record: most
+ * records are never saved, because there are many tests between two saves. */
+static inline bool beats_kept(void)
+{
+    if (!tests_made)
+        return false;
+    for (int i = tests_made; i--;)
+        if (tests[i].best & KEPT)
+            return tests[tests_made - 1].avg > tests[i].avg;
+    return true;
+}
 
 #define MAGIC 0x3154454E38343032ULL /* "2048NET1" */
 #define BLOCK 4096
