@@ -6,7 +6,8 @@
  * it plays: over 1,500 games it makes a 16384 in 72.6% of them, and in 73.7% without rounding, which is within the luck
  * of so many games. That leaves about a tenth of the file.
  *
- * Each of the three tables becomes a file of its own, so that the game can start with the first. network.ts reads them:
+ * The three tables are packed one by one, so that the game can start with the first, and cut into pieces of less than
+ * 10 MB, which is easier to upload. network.ts reads them:
  *
  *   how many bytes the first part has, and how many weights there are, in 4 bytes each
  *   how many weights nobody has learned yet, how many have been learned, and so on in turn, 7 bits to a byte
@@ -16,7 +17,7 @@
 import { closeSync, mkdirSync, openSync, readSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import { SETS, SMALL_AT, STEP, setSize } from "./network.ts";
+import { PIECES, SETS, SMALL_AT, STEP, setSize } from "./network.ts";
 
 const [path, folder] = process.argv.slice(2);
 if (!path || !folder) throw new Error("usage: node space/pack.ts NETWORK FOLDER");
@@ -100,6 +101,7 @@ sets.forEach((set, s) => {
   sizes.writeUInt32LE(runs.length, 0);
   sizes.writeUInt32LE(n, 4);
   const packed = gzipSync(Buffer.concat([sizes, Buffer.from(runs), codes.subarray(0, n), Buffer.from(Int16Array.from(wide).buffer)]), { level: 9 });
-  writeFileSync(join(folder, `network-${s}.bin`), packed);
-  console.log(`network-${s}.bin: ${n} weights, ${(packed.length / 1e6).toFixed(1)} MB`);
+  const size = Math.ceil(packed.length / PIECES[s]!);
+  for (let i = 0; i < PIECES[s]!; i++) writeFileSync(join(folder, `network-${s}-${i}.bin`), packed.subarray(i * size, (i + 1) * size));
+  console.log(`network-${s}: ${n} weights, ${PIECES[s]} pieces of ${(size / 1e6).toFixed(1)} MB`);
 });

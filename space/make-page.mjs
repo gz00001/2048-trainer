@@ -3,7 +3,7 @@
  *
  * ORIGINAL is Gabriele Cirulli's 2048, and NETWORK the folder that pack.ts made. The game's scripts and styles are copied
  * as they are. Only the text around the board changes: the bar for the bot is new, and the original's note that it is
- * the official site would not be true here. Everything of the bot is in the folder bot.
+ * the official site would not be true here. Everything of the bot is in the folder bot. PAGE is all there is in the Space.
  */
 import { build } from "esbuild";
 import { copyFileSync, cpSync, readFileSync, writeFileSync } from "node:fs";
@@ -16,6 +16,7 @@ for (const part of ["js", "style/main.css", "style/fonts", "meta", "favicon.ico"
 cpSync(network, join(page, "bot"), { recursive: true });
 await build({ entryPoints: ["worker.ts", "tables.ts"].map((file) => join(here, file)), outdir: join(page, "bot"), bundle: true, target: "es2022", logLevel: "warning" });
 for (const file of ["bot.js", "bot.css"]) copyFileSync(join(here, file), join(page, "bot", file));
+copyFileSync(join(here, "README.md"), join(page, "README.md"));
 
 let html = readFileSync(join(original, "index.html"), "utf8");
 /** Replaces exactly one place, so a changed original can't go unnoticed. */

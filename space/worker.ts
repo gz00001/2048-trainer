@@ -5,6 +5,7 @@
  * tables.ts has worked them out.
  */
 import { Table } from "./endgame.ts";
+import { PIECES } from "./network.ts";
 import { Player, largest } from "./player.ts";
 
 /** What the page sends: the board as 16 digits, 0 for empty, 1 for a 2, g for a 65536. Or a table. */
@@ -21,20 +22,25 @@ let loading: Promise<void> | undefined, waiting = false;
 /** Downloads the next part of the network and unpacks it. */
 const load = (): Promise<void> =>
   (loading ??= (async () => {
-    const answer = await fetch(beside(`network-${player.network.sets}.bin`));
-    if (!answer.ok || !answer.body) throw new Error(`the server answered ${answer.status}`);
-    const size = Number(answer.headers.get("content-length"));
-    let got = 0;
-    const counted = answer.body.pipeThrough(
-      new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
-        transform(part, to) {
-          got += part.length;
-          if (waiting) tell({ loading: size ? Math.min(got / size, 1) : 0 });
-          to.enqueue(part);
-        },
-      }),
-    );
-    player.network.add(await new Response(counted.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());
+    const s = player.network.sets;
+    const answers = await Promise.all(Array.from({ length: PIECES[s]! }, (_, i) => fetch(beside(`network-${s}-${i}.bin`))));
+    let size = 0, got = 0;
+    for (const answer of answers) {
+      if (!answer.ok) throw new Error(`the server answered ${answer.status}`);
+      size += Number(answer.headers.get("content-length"));
+    }
+    const pieces = answers.map(async (answer) => {
+      const parts: Uint8Array<ArrayBuffer>[] = [];
+      for (const reader = answer.body!.getReader(); ; ) {
+        const { value } = await reader.read();
+        if (!value) return parts;
+        parts.push(value);
+        got += value.length;
+        if (waiting) tell({ loading: size ? Math.min(got / size, 1) : 0 });
+      }
+    });
+    const packed = new Blob((await Promise.all(pieces)).flat());
+    player.network.add(await new Response(packed.stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());
   })().finally(() => (loading = undefined)));
 
 self.onmessage = async ({ data }: MessageEvent<Question>) => {

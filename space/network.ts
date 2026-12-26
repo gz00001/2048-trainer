@@ -14,6 +14,8 @@ export const SETS = [
   { from: 12, base: 13 },
   { from: 13, base: 14 },
 ];
+/** how many files the weights of each set come in */
+export const PIECES = [2, 2, 3];
 /** the weights are whole numbers of this */
 export const STEP = 8;
 
@@ -58,7 +60,7 @@ export class Network {
     return this.large.length;
   }
 
-  /** The next set, from the file pack.ts wrote, unzipped. */
+  /** The next set, as pack.ts packed it, unzipped. */
   add(data: ArrayBuffer): void {
     const s = this.sets, view = new DataView(data), size = setSize(s);
     const nruns = view.getUint32(0, true), n = view.getUint32(4, true);

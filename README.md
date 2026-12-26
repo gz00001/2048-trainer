@@ -93,7 +93,7 @@ node --experimental-strip-types space/pack.ts DIR/best.net SMALL    # the networ
 node space/make-page.mjs GAME SMALL PAGE                            # the original with the bot added: any web server will do
 ```
 
-`space/hub/` is everything the Space itself holds. Hugging Face builds the page from this repository whenever one of those files changes there.
+PAGE is then everything the Space holds. (Hugging Face can also build a page itself, but only for accounts with credits.)
 
 The site at the top doesn't use any of this yet. An earlier plan for that is in `docs/superpowers/specs/2026-12-14-big-network-design.md`.
 

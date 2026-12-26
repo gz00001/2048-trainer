@@ -10,6 +10,7 @@ import { gunzipSync } from "node:zlib";
 import vm from "node:vm";
 import { move as moveInCore } from "../src/core/board.ts";
 import { Table } from "../space/endgame.ts";
+import { PIECES } from "../space/network.ts";
 import { Player, largest, move } from "../space/player.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -96,9 +97,7 @@ test("the endgame tables hold the exact chances", () => {
 
 test("the player makes the move that the tables like best, in every turn of the board", () => {
   const player = new Player(), table = new Table(8, new Uint32Array(3e6));
-  player.network.add(new Uint8Array(gunzipSync(readFileSync(join(nothing(), "network-0.bin")))).buffer);
-  player.network.add(new Uint8Array(gunzipSync(readFileSync(join(nothing(), "network-1.bin")))).buffer);
-  player.network.add(new Uint8Array(gunzipSync(readFileSync(join(nothing(), "network-2.bin")))).buffer);
+  read(player, nothing());
   player.tables.push(table);
   // 128 and 128 side by side at the end: right or left makes a 256, though it takes the six out of place for a moment
   const board = [13, 12, 11, 10, 9, 8, 7, 7, 1, 2, 1, 2, 2, 1, 2, 1];
@@ -117,6 +116,11 @@ test("the player makes the move that the tables like best, in every turn of the 
     assert.equal(after.filter((tile) => tile === 8).length, 2, `turn ${turn}: ${d}`);
   }
 });
+
+/** gives a player the network that pack.ts put in a folder */
+function read(player: Player, folder: string) {
+  PIECES.forEach((n, s) => player.network.add(new Uint8Array(gunzipSync(Buffer.concat(Array.from({ length: n }, (_, i) => readFileSync(join(folder, `network-${s}-${i}.bin`)))))).buffer));
+}
 
 let packedNothing = "";
 /** the files of a network that has learned nothing */
@@ -144,7 +148,7 @@ function open(page: string, download: (file: string) => Response) {
       workers.push(script);
       if (script === "bot/tables.js") return;
       const pass = (data: unknown) => setImmediate(() => this.onmessage({ data: structuredClone(data) }));
-      this.inside = { console: { error: (e: unknown) => quiet.push(String(e)) }, URL, Response, TransformStream, DecompressionStream, setTimeout, location: { href: `http://page/${script}` }, postMessage: pass, fetch: async (url: URL) => (asked.push(url.pathname), download(join(page, url.pathname))) };
+      this.inside = { console: { error: (e: unknown) => quiet.push(String(e)) }, URL, Response, Blob, DecompressionStream, setTimeout, location: { href: `http://page/${script}` }, postMessage: pass, fetch: async (url: URL) => (asked.push(url.pathname), download(join(page, url.pathname))) };
       this.inside.self = this.inside;
       vm.runInNewContext(readFileSync(join(page, script), "utf8"), this.inside);
     }
@@ -208,7 +212,7 @@ test("the bot plays the original on the web page, and the visitor can take over"
   await until("playing on", () => visitor.moves() % 10 === 0);
   assert.equal(visitor.game.actuator.wins, 0);
   assert.deepEqual(visitor.workers, ["bot/worker.js", "bot/tables.js"]);
-  assert.deepEqual(visitor.asked.slice(0, 2), ["/bot/network-0.bin", "/bot/network-0.bin"]);
+  assert.deepEqual(visitor.asked.slice(0, 4), ["/bot/network-0-0.bin", "/bot/network-0-1.bin", "/bot/network-0-0.bin", "/bot/network-0-1.bin"]);
 
   // the visitor takes over, and hands the game back
   await until("a new game", () => !visitor.game.over);
@@ -253,7 +257,7 @@ test("the small network makes the same moves as the program in C", { skip: nativ
   writeFileSync(net, file);
   execFileSync(process.execPath, ["--experimental-strip-types", "--no-warnings", join(root, "space", "pack.ts"), net, join(work, "small")]);
   const player = new Player();
-  for (let s = 0; s < 3; s++) player.network.add(new Uint8Array(gunzipSync(readFileSync(join(work, "small", `network-${s}.bin`)))).buffer);
+  read(player, join(work, "small"));
 
   let same = 0, all = 0, top = 0;
   const bot = compile("bot");
