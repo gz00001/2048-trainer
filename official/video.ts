@@ -14,10 +14,9 @@
  * are several moves, so not every board is seen. The game is checked first (proof.ts).
  */
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { Firefox } from "./firefox.ts";
 import { pageOf } from "./page.ts";
@@ -120,7 +119,7 @@ async function video(game: string, dir: string, fps: number, hold: number, work:
   }
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+if (process.argv[1] && realpathSync(process.argv[1]) === import.meta.filename) { // also through a link
   const { values: option, positionals: [game, dir] } = parseArgs({
     allowPositionals: true,
     options: { fps: { type: "string", default: "60" }, hold: { type: "string", default: "5" }, work: { type: "string" } },

@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -49,6 +49,17 @@ test("a kept game is checked from the first tile to the last", () => {
   assert.deepEqual(tiles("hg00000000000000").slice(14), [65536, 131072]);
   assert.deepEqual(press(tiles("00000000000000ff"), "l"), { after: [65536, ...Array(15).fill(0)], points: 65536 });
   assert.equal(press(tiles("0000000000000gg0"), "r").points, 131072);
+});
+
+test("a kept game can be checked through a link to this folder", { skip: process.platform === "win32" ? "links need more rights on Windows" : false }, () => {
+  // on the Pi a link points to the version in use
+  const dir = join(work, "linked"), through = join(work, "current");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "moves.txt"), "0000000000000011 l\n");
+  writeFileSync(join(dir, "state.json"), JSON.stringify({ grid: { cells: [[{ position: { x: 0, y: 0 }, value: 4 }, { position: { x: 0, y: 1 }, value: 2 }]] }, score: 4 }));
+  symlinkSync(root, through);
+  assert.match(execFileSync(process.execPath, [join(through, "official", "proof.ts"), dir], { encoding: "utf8" }), /^right: 1 moves/);
+  assert.equal(spawnSync(process.execPath, [join(through, "official", "video.ts")]).status, 2, "it says how it is used");
 });
 
 /** Makes a video of a kept game and looks at some of its pictures: do they show the board of that moment? */

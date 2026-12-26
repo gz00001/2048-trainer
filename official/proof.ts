@@ -5,9 +5,8 @@
  * one new 2 or 4, and the end is what the game itself saved: the same tiles and the same score. The rules are written
  * down once more here on purpose, in the plainest way, instead of asking the player's own copy of the game.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 
 /** 16 digits in base 32, one for each cell from the bottom right to the top left: 0 is empty, 1 a 2, 2 a 4, f a 32768,
  *  g a 65536 and h a 131072. */
@@ -69,7 +68,7 @@ export function check(dir: string): Proof {
   return { moves: lines.length, score, largest: Math.max(...end), fours: fours / lines.length };
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+if (process.argv[1] && realpathSync(process.argv[1]) === import.meta.filename) { // also through a link
   const { moves, score, largest, fours } = check(process.argv[2]);
   console.log(`right: ${moves} moves from an empty board to a ${largest}, ${score} points as the game says, ${(100 * fours).toFixed(1)}% of the new tiles were a 4`);
 }
