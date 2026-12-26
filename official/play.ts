@@ -180,7 +180,7 @@ function report(id: number, state: string) {
   games++;
   for (let tile = 8192; tile <= largest; tile *= 2) reached.set(tile, (reached.get(tile) ?? 0) + 1);
   const often = [...reached].sort(([a], [b]) => a - b).map(([tile, n]) => `${tile} in ${n}`).join(", ");
-  say(`window ${id + 1}: over with a ${largest}, a total of ${total}, ${score} points, ${played[id].length} moves | ${games} games, ${Math.round((moves / (Date.now() - began)) * 1000)} moves a second, ${often || "no 8192 yet"}`);
+  say(`window ${id + 1}: over, largest tile ${largest}, a total of ${total}, ${score} points, ${played[id].length} moves | ${games} games, ${Math.round((moves / (Date.now() - began)) * 1000)} moves a second, ${often || "no 8192 yet"}`);
 }
 
 async function keepGame(firefox: Firefox, id: number, state: string) {
