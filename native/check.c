@@ -1,0 +1,375 @@
+/*
+ * Checks engine.h against slow, obvious versions of the same things and against numbers from src/core, and that what
+ * the trainer saves comes back.
+ *   gcc -O2 -mcpu=native -fno-strict-aliasing -o check check.c -lm && ./check
+ */
+#include "net.h"
+#include <signal.h>
+#include <sys/resource.h>
+
+#define OK(what, ...)                                    \
+    do {                                                 \
+        if (!(what)) {                                   \
+            printf("line %d: ", __LINE__);               \
+            printf(__VA_ARGS__);                         \
+            printf("\n");                                \
+            exit(1);                                     \
+        }                                                \
+    } while (0)
+
+static u64 seed = 12345;
+static int at(u64 b, int k) { return b >> 4 * k & 15; }
+
+/* a board like those of a real game: many small tiles, few large ones, some empty cells */
+static u64 some_board(int largest)
+{
+    u64 b = 0;
+    for (int k = 0; k < 16; k++) {
+        u64 z = next_random64(&seed);
+        int v = z % 5 ? (int)(z >> 8 & 7) : (int)((z >> 8) % (largest + 1));
+        b |= (u64)(v > largest ? largest : v) << 4 * k;
+    }
+    return b;
+}
+
+static void check_moves(void)
+{
+    for (int n = 0; n < 300000; n++) {
+        u64 b = some_board(15), after[4];
+        int reward[4];
+        all_moves(b, after, reward);
+        for (int d = 0; d < 4; d++) {
+            u64 out = 0;
+            int score = 0;
+            for (int line = 0; line < 4; line++) {
+                int cell[4], v[4], m = 0;
+                for (int i = 0; i < 4; i++) /* from the side the tiles move to */
+                    cell[i] = d == UP ? i * 4 + line : d == DOWN ? (3 - i) * 4 + line : d == LEFT ? line * 4 + i : line * 4 + 3 - i;
+                for (int i = 0; i < 4; i++)
+                    if (at(b, cell[i]))
+                        v[m++] = at(b, cell[i]);
+                for (int i = 0, o = 0; i < m; i++, o++) {
+                    int x = v[i];
+                    if (i + 1 < m && v[i + 1] == x) {
+                        score += 2 << x;
+                        x = x < 15 ? x + 1 : 15;
+                        i++;
+                    }
+                    out |= (u64)x << 4 * cell[o];
+                }
+            }
+            OK(after[d] == out, "move %d of %016llx gives %016llx, not %016llx", d, (long long)b, (long long)after[d], (long long)out);
+            OK(reward[d] == (out == b ? -1 : score), "move %d of %016llx scores %d", d, (long long)b, reward[d]);
+        }
+        int top = max_tile(b);
+        OK(level(b) == (top < 12 ? 0 : top - 11), "level of %016llx is %d", (long long)b, level(b));
+        for (int k = 0; k < 16; k++)
+            OK((empty_cells(b) >> 4 * k & 15) == (at(b, k) == 0), "empty cells of %016llx", (long long)b);
+    }
+}
+
+/* the same seeds, numbers and games as src/core */
+static void check_games(void)
+{
+    static const struct {
+        int score, moves;
+        u64 end;
+    } games[] = {{3304, 274, 0x4578245213462151}, {2540, 217, 0x4568145221251232}, {1520, 160, 0x4564347223541212}};
+    OK(mix_seed(20481, 7, 0) == 2966191754 && mix_seed(20481, 7, 1999) == 2966190405, "seeds");
+    u32 s = mix_seed(20481, 7, 0);
+    OK(next_random(&s) == 4291017081 && next_random(&s) == 2179426396 && next_random(&s) == 814978977, "random numbers");
+    for (int i = 0; i < 3; i++) { /* always the first move that works: left, down, right, up */
+        s = mix_seed(20481, 7, i);
+        u64 b = spawn(spawn(0, &s), &s), after[4];
+        int score = 0, moves = 0, reward[4], d;
+        for (;;) {
+            all_moves(b, after, reward);
+            for (d = 3; d >= 0 && reward[d] < 0; d--)
+                ;
+            if (d < 0)
+                break;
+            score += reward[d];
+            moves++;
+            b = spawn(after[d], &s);
+        }
+        OK(score == games[i].score && moves == games[i].moves && b == games[i].end, "game %d ends with %d points after %d moves", i, score, moves);
+    }
+}
+
+static void check_look_up(void)
+{
+    static const int pattern[LARGE + SMALL][6] = {{0, 1, 2, 3, 4, 5}, {4, 5, 6, 7, 8, 9}, {0, 1, 2, 4, 5, 6}, {4, 5, 6, 8, 9, 10}, {0, 1, 2, 5, 6, 9}, {0, 1, 4, 5, 6, 7}, {0, 1, 5, 6, 7, 10}, {1, 2, 3, 5, 6, 9},
+        {3, 2, 1, 0}, {7, 6, 5, 4}, {5, 4, 1, 0}, {6, 5, 2, 1}, {10, 9, 6, 5}};
+    for (int n = 0; n < 100000; n++) {
+        static const int largest[] = {11, 12, 13, 14, 15};
+        u64 b = some_board(largest[n % 5]);
+        int top = max_tile(b), s = 0;
+        while (s + 1 < nsets && top >= sets[s + 1].from)
+            s++;
+        u32 ix[LOOKUPS];
+        look_up(b, ix);
+        for (int p = 0; p < LARGE + SMALL; p++) {
+            u32 want[8], sum = 0, sum_want = 0;
+            for (int turn = 0; turn < 8; turn++) {
+                u64 i = 0;
+                for (int k = 0; k < (p < LARGE ? 6 : 4); k++) {
+                    int r = pattern[p][k] / 4, c = pattern[p][k] % 4;
+                    if (turn & 4) {
+                        int x = r;
+                        r = c;
+                        c = x;
+                    }
+                    if (turn & 1)
+                        r = 3 - r;
+                    if (turn & 2)
+                        c = 3 - c;
+                    i = i * (p < LARGE ? sets[s].base : 16) + at(b, r * 4 + c);
+                }
+                want[turn] = i + (p < LARGE ? sets[s].at + (u64)p * sets[s].tab : sets[s].small + (u64)(p - LARGE) * 65536);
+                sum_want += want[turn] * 2654435761u;
+            }
+            for (int i = 0; i < 8; i++) {
+                sum += ix[p * 8 + i] * 2654435761u;
+                int found = 0;
+                for (int j = 0; j < 8; j++)
+                    found |= ix[p * 8 + i] == want[j];
+                OK(found, "pattern %d of %016llx looks in the wrong place", p, (long long)b);
+            }
+            OK(sum == sum_want, "pattern %d of %016llx misses a turn", p, (long long)b);
+        }
+        /* turning the board changes the order, not the value */
+        u32 other[LOOKUPS];
+        look_up(transpose(flip(b)), other);
+        u32 x = 0, y = 0;
+        for (int i = 0; i < LOOKUPS; i++)
+            x += ix[i] * 2654435761u, y += other[i] * 2654435761u;
+        OK(x == y, "%016llx turned is another board", (long long)b);
+    }
+}
+
+/* a board of a later stage starts with what the stage before knows about it */
+static void check_inheritance(void)
+{
+    for (int n = 0; n < 20000; n++) {
+        u64 b = some_board(14);
+        u32 ix[LOOKUPS], old[LOOKUPS];
+        int top = 0, fresh;
+        for (int k = 0; k < 16; k++)
+            top += at(b, k) == 14;
+        if (max_tile(b) != 14 || top != 1)
+            continue;
+        u64 before = b; /* the same board while its largest tile was an 8192 */
+        for (int k = 0; k < 16; k++)
+            if (at(b, k) == 14)
+                before -= 1ull << 4 * k;
+        look_up(b, ix);
+        look_up(before, old);
+        float want = 0;
+        for (int i = 0; i < LOOKUPS; i++)
+            cells[old[i]].w = (float)(next_random64(&seed) >> 50) + 1; /* 0 would be: not learned */
+        for (int i = 0; i < LOOKUPS; i++)
+            want += cells[old[i]].w;
+        float got = value(ix, &fresh);
+        OK(fresh && fabsf(got - want) < 1, "%016llx is worth %f, not %f", (long long)b, got, want);
+        inherit(ix);
+        got = value(ix, &fresh);
+        OK(!fresh && fabsf(got - want) < 1, "%016llx keeps %f, not %f", (long long)b, got, want);
+        for (int i = 0; i < LOOKUPS; i++)
+            cells[old[i]].w = cells[ix[i]].w = 0;
+    }
+}
+
+/* against the same sums in full precision, on average over 30 tries because the compact numbers are rounded by chance */
+static void check_learning(void)
+{
+    enum { TRIES = 30 };
+    double size = 0, rate = 0, sum = 0, sum_want = 0;
+    u32 ix[LOOKUPS];
+    int fresh;
+    look_up(0xFEDCBA9876543210, ix); /* 16 different cells, so that no weight is looked up twice */
+    for (int i = 0; i < LOOKUPS; i++)
+        for (int j = 0; j < i; j++)
+            OK(ix[i] != ix[j], "the board for this check looks up a weight twice");
+    for (int try = 0; try < TRIES; try++) {
+        double w[LOOKUPS] = {0}, e[LOOKUPS] = {0}, a[LOOKUPS] = {0};
+        u64 z = next_random64(&seed), y = next_random64(&seed);
+        uint32x4_t rnd = {(u32)z | 1, (z >> 32) | 1, (u32)y | 1, (y >> 32) | 1};
+        for (int n = 0; n < 5000; n++) {
+            /* errors that mostly cancel out, now and then a run of the same sign */
+            float err = ((next_random64(&seed) >> 32) / 4294967296.0 - (n % 1000 < 100 ? 0.1 : 0.5)) * 2000;
+            for (int i = 0; i < LOOKUPS; i++) {
+                w[i] += 0.5 * err / LOOKUPS * (a[i] ? fabs(e[i]) / a[i] : 1);
+                e[i] += err;
+                a[i] += fabs(err);
+            }
+            float before = value(ix, &fresh), got = learn_board(ix, err, 0.5f, &rnd);
+            OK(fabs(value(ix, &fresh) - before - got) < 0.1, "says it moved %f, moved %f", got, value(ix, &fresh) - before);
+        }
+        for (int i = 0; i < LOOKUPS; i++) {
+            cell_t *c = &cells[ix[i]];
+            u32 bits = (u32)c->a << 16;
+            float x;
+            memcpy(&x, &bits, 4);
+            size += (x / a[i] - 1) / LOOKUPS / TRIES;
+            rate += (c->r / 32767.0 - e[i] / a[i]) / LOOKUPS / TRIES;
+            sum += c->w;
+            sum_want += w[i];
+            *c = (cell_t){0, 0, 0};
+        }
+    }
+    OK(fabs(size) < 0.005, "sizes are off by %f on average", size);
+    OK(fabs(rate) < 0.001, "learning rates are off by %f on average", rate);
+    OK(fabs(sum / sum_want - 1) < 0.01, "the value reaches %f, not %f", sum, sum_want);
+}
+
+/* what is saved comes back, and a damaged file or a full card does no harm */
+static size_t learned(void)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < ncells; i++)
+        n += cells[i].w != 0 || cells[i].a || cells[i].r;
+    return n;
+}
+static float size_of(const cell_t *c)
+{
+    float x;
+    memcpy(&x, &(u32){(u32)c->a << 16}, 4);
+    return x;
+}
+static void check_files(void)
+{
+    enum { N = 100000 };
+    static u32 where[N];
+    static cell_t was[N];
+    static const char file[] = "check.net";
+    size_t n = 0;
+    for (int i = 0; i < N; i++) {
+        /* the first and the last one, some alone, some in a row */
+        where[i] = i == 0 ? 0 : i == 1 ? ncells - 1 : i % 10 ? where[i - 1] + 1 : next_random64(&seed) % (ncells - 100);
+        if (i == 2)
+            where[i] = 4095;
+        cell_t *c = &cells[where[i]];
+        if (c->a)
+            continue;
+        u64 z = next_random64(&seed);
+        float size = exp2f((z & 1023) / 1023.0f * 50), w = ((z >> 10 & 0xffffff) / 8388608.0f - 1) * 60000;
+        u32 bits;
+        memcpy(&bits, &size, 4);
+        *c = (cell_t){w, bits >> 16, (int16_t)((int)(z >> 40 & 0xffff) % 65535 - 32767)};
+        n++;
+    }
+    for (int i = 0; i < N; i++)
+        was[i] = cells[where[i]];
+    tests = calloc(KEEP_TESTS + 1, sizeof *tests);
+    tests[0] = (test_t){.at = 1, .avg = 1234.5, .best = 1};
+    tests[1] = (test_t){.at = 2, .moves = 99, .avg = 1000.25, .round = 1, .reach = {1, 0.5}};
+    tests_made = 2, round_now = 7, moves = 123456789012, games = 345, done_in_round = 6.5, unknown = 320000;
+    u64 size = 0, again;
+    OK(write_net(file, &size), "can't write %s: %s", file, strerror(errno));
+    OK(size < n * 7 + 40000 * 530, "the file has %lld bytes for %zu weights", (long long)size, n);
+
+    for (int round = 0; round < 2; round++) { /* loaded as it is, then after a save that failed halfway */
+        if (round) {
+            struct rlimit old, half = {size / 2, RLIM_INFINITY};
+            getrlimit(RLIMIT_FSIZE, &old);
+            half.rlim_max = old.rlim_max;
+            signal(SIGXFSZ, SIG_IGN);
+            setrlimit(RLIMIT_FSIZE, &half);
+            OK(!write_net(file, &again) && errno == EFBIG, "didn't notice that the file isn't whole");
+            setrlimit(RLIMIT_FSIZE, &old);
+            OK(access("check.net.new", F_OK), "leaves half a file behind");
+        }
+        madvise(cells, ncells * sizeof *cells, MADV_DONTNEED);
+        tests_made = round_now = 0, moves = games = 0, done_in_round = 0, unknown = 0;
+        memset(tests, 0, 2 * sizeof *tests);
+        OK(read_net(file) == 1, "can't read %s", file);
+        OK(tests_made == 2 && round_now == 7 && moves == 123456789012 && games == 345 && done_in_round == 6.5 && unknown == 320000, "the counts are wrong");
+        OK(tests[0].avg == 1234.5 && tests[0].best && tests[1].moves == 99 && tests[1].reach[1] == 0.5 && !tests[1].best, "the tests are wrong");
+        for (int i = 0; i < N; i++) {
+            const cell_t *c = &cells[where[i]], *o = &was[i];
+            OK(c->w == o->w, "weight %u is %f, not %f", where[i], c->w, o->w);
+            OK(fabsf(size_of(c) / size_of(o) - 1) < 0.14, "weight %u has seen errors of %g, not %g", where[i], size_of(c), size_of(o));
+            OK(abs(c->r - o->r) < 280, "weight %u learns at %d, not %d", where[i], c->r, o->r);
+        }
+        OK(learned() == n, "%zu weights, not %zu", learned(), n);
+    }
+
+    /* one wrong bit anywhere, or an end that is missing */
+    for (int i = 0; i < 12; i++) {
+        u64 at = i < 4 ? (u64[]){3, 60, size - 1, size - 9}[i] : next_random64(&seed) % size;
+        FILE *f = fopen(file, "r+b");
+        fseek(f, at, SEEK_SET);
+        int byte = fgetc(f);
+        fseek(f, at, SEEK_SET);
+        fputc(byte ^ 1 << i % 8, f);
+        fclose(f);
+        OK(read_net(file) == -1, "didn't notice a wrong bit in byte %lld", (long long)at);
+        if (i < 2)
+            OK(!learned(), "keeps weights of a damaged file");
+        f = fopen(file, "r+b");
+        fseek(f, at, SEEK_SET);
+        fputc(byte, f);
+        fclose(f);
+    }
+    OK(read_net(file) == 1, "the file should be fine again");
+    for (int i = 0; i < 3; i++) {
+        OK(!truncate(file, i == 0 ? size - 1 : i == 1 ? size / 2 : 10), "can't cut the file");
+        OK(read_net(file) == -1, "didn't notice that the end is missing");
+    }
+    unlink(file);
+    OK(read_net(file) == 0, "found a file that isn't there");
+    OK(!learned(), "weights are left over");
+    unknown = 0;
+}
+
+/* playing and learning for a while must make it better at the game */
+static void check_progress(void)
+{
+    static u64 boards[20000];
+    static float rewards[20000];
+    double early = 0, late = 0;
+    for (int game = 0; game < 1500; game++) {
+        u64 b = spawn_fast(spawn_fast(0, &seed), &seed);
+        int n = 0, score = 0;
+        for (;;) {
+            u64 after[4];
+            int reward[4], best = -1, fresh;
+            float top = 0;
+            all_moves(b, after, reward);
+            for (int d = 0; d < 4; d++) {
+                if (reward[d] < 0)
+                    continue;
+                u32 ix[LOOKUPS];
+                look_up(after[d], ix);
+                float v = reward[d] + value(ix, &fresh);
+                if (best < 0 || v > top)
+                    top = v, best = d;
+            }
+            if (best < 0)
+                break;
+            boards[n] = after[best];
+            rewards[n++] = reward[best];
+            score += reward[best];
+            b = spawn_fast(after[best], &seed);
+        }
+        learn_game(boards, rewards, n, 1, 0.5f, &seed);
+        *(game < 100 ? &early : &late) += game < 100 ? score / 100.0 : game >= 1400 ? score / 100.0 : 0;
+    }
+    OK(late > 6000 && late > 3 * early, "averages %.0f points at first and %.0f later", early, late);
+    printf("learning: %.0f points at first, %.0f after 1,400 games\n", early, late);
+}
+
+int main(void)
+{
+    build_rows();
+    build_sets(STAGES, NSTAGES);
+    check_moves();
+    check_games();
+    check_look_up();
+    check_inheritance();
+    check_learning();
+    check_files();
+    check_progress();
+    printf("all good\n");
+    return 0;
+}

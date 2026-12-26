@@ -16,7 +16,7 @@ Live: https://2048bot.pages.dev
 
 ```
 npm install
-npm test             # engine and learner tests
+npm test             # engine and learner tests; on 64-bit Arm Linux also those of native/
 npm run bench -- --net n5x8 --seconds 120   # local learning curve
 npm run dev          # local trainer and dashboard on http://localhost:8787
 npm run deploy       # build the dashboard and deploy the trainer Worker
@@ -27,15 +27,24 @@ npm run build:viewer # desktop progress window: viewer\bin\2048 Trainer.exe
 
 ## The big network
 
-`npm run train:big -- --dir DIR --status FILE` trains a bigger network on a small computer, such as a Raspberry Pi 5. Add `--threads 2` to use two processor cores (on a Pi 5, two train 1.97 times and three 2.86 times as fast as one). It needs about 2 GB of memory and Node 22.15 or newer.
+`native/` trains a much stronger network on a small computer, in the background, for as long as it is left running. It is written in C for 64-bit Arm (Linux and gcc) and was made for a Raspberry Pi 5, where three processor cores make about 430,000 moves a second.
 
-- **The network** (`n6x8s2`) is the site's network with one more cell on every pattern: 1.07 GB of weights, far more than a Worker can hold. It starts as an exact copy of the site champion's play.
-- **Rounds** work like the trainer's, with 2,000 test games instead of 128. The gains left are small, and 128 games can't tell them from luck.
-- **Saving.** Training stays in memory. The best network goes to `DIR` once a day and when the program is stopped (SIGTERM), only if it is new, and holds only what changed since the start. A restart carries on from it.
+```
+cd native
+gcc -O3 -mcpu=native -fno-strict-aliasing -o train train.c -lpthread -lm
+gcc -O3 -mcpu=native -fno-strict-aliasing -o play play.c -lpthread -lm
+./train --dir DIR --status FILE --threads 3   # train; the options are at the top of train.c
+./play DIR/best.net --games 1000 --look 1     # see how far it gets when it looks ahead
+```
+
+- **The network** has 8 patterns of six cells and 5 of four, with tables of their own for each stage of the game: from the start, and once there is a 4096, an 8192, a 16384 and a 32768. A weight that is new in one stage starts as the same weight in the stage before, so no stage starts from nothing. That is 348 million weights, in up to 2.8 GB of memory.
+- **Learning** starts from nothing. Every weight has a learning rate of its own, which falls once its errors cancel out (temporal coherence learning). The stages, the small patterns and the learning rates follow [Jaśkowski's paper on 2048](https://arxiv.org/abs/1604.05085).
+- **Rounds.** After every 250 million practice moves (`--round`) it plays the same 2,000 test games, without looking ahead. The first 128 are the site's own.
+- **Saving.** Training stays in memory. Every 2 hours (`--save-hours`) and when it is stopped (SIGTERM), everything it has learned goes to `DIR/latest.net`, and a restart carries on from there. `best.net` is the save that followed the best test. A power cut in the middle of a save does no harm, and if a file is ever damaged, it notices and uses the other one.
 - **Heat.** It pauses at 70 C (`--max-temp`) and carries on 8 degrees lower.
-- **Watching and controlling it.** The folder of `--status` also gets `history.json`, every test so far. An empty file named `pause` there makes it wait, with everything kept in memory, until the file is removed. One named `save` makes it save the best network now.
+- **Watching and controlling it.** The folder of `--status` also gets `history.json`, every test so far. An empty file named `pause` there makes it wait, with everything kept in memory, until the file is removed. One named `save` makes it save now.
 
-The site doesn't use it yet. The plan for that is in `docs/superpowers/specs/2026-12-14-big-network-design.md`.
+The site doesn't use it yet. An earlier plan for that is in `docs/superpowers/specs/2026-12-14-big-network-design.md`.
 
 ## Desktop viewer
 

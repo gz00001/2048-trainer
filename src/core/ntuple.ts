@@ -171,12 +171,6 @@ export class NTupleNet {
         idx[f] = i;
         s += w[i];
       }
-    } else if (this.uniform === 6) {
-      for (let f = 0, p = 0; f < F; f++, p += 6) {
-        const i = b + fOff[f] + ((c[pos[p]] << 20) | (c[pos[p + 1]] << 16) | (c[pos[p + 2]] << 12) | (c[pos[p + 3]] << 8) | (c[pos[p + 4]] << 4) | c[pos[p + 5]]);
-        idx[f] = i;
-        s += w[i];
-      }
     } else {
       const fLen = this.fLen;
       for (let f = 0, p = 0; f < F; f++) {
@@ -267,22 +261,6 @@ export const NETS: Record<string, NetSpec> = {
       [0, 4, 5, 6, 7],
       [0, 1, 5, 6, 7],
       [1, 2, 3, 5, 6],
-    ],
-    stages: [12],
-  },
-  // n5x8s2 with one touching cell added to the end of every pattern. 1.07 GB:
-  // trained by scripts/train-big.ts, far too big for a Worker. See scripts/grow.ts.
-  n6x8s2: {
-    id: "n6x8s2",
-    tuples: [
-      [0, 1, 2, 3, 4, 5],
-      [4, 5, 6, 7, 8, 9],
-      [0, 1, 2, 4, 5, 6],
-      [4, 5, 6, 8, 9, 10],
-      [1, 2, 5, 6, 9, 0],
-      [0, 4, 5, 6, 7, 1],
-      [0, 1, 5, 6, 7, 10],
-      [1, 2, 3, 5, 6, 9],
     ],
     stages: [12],
   },

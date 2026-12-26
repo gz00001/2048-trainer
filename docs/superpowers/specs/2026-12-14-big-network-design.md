@@ -7,6 +7,12 @@ the owner's Raspberry Pi instead of on the admin page, and tested on 2,000
 games. The network and its exact start are built as described below. The admin
 page, storage and site parts are not built.
 
+**Changed 2026-12-25:** `scripts/train-big.ts` levelled off after 7 billion
+moves and is replaced by `native/`, a trainer in C with another network (more
+stages, extra small patterns) that starts from nothing. It is not a copy of the
+small champion, and a delta from the small champion can't store it. If the site
+gets a "Strong bot", the network and storage parts below need a new design.
+
 ## Why
 
 The live network (n5x8s2: 8 five-cell patterns, 2 stages, 67 MB) has levelled

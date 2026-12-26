@@ -234,23 +234,8 @@ export class TrainingRun {
     }
     used += this.evaluator.step(budget);
     if (!this.evaluator.done) return { used, event: "none" };
-    this.finishGeneration(this.evaluator.results);
+    this.finishGeneration();
     return { used, event: "generation" };
-  }
-
-  /** Training games played elsewhere, on this run's own weights (scripts/crew.ts). */
-  addPlayed(p: { moves: number; updates: number; games: GameResult[] }): void {
-    this.learner.totalMoves += p.moves;
-    this.learner.totalUpdates += p.updates;
-    this.learner.totalGames += p.games.length;
-    for (const g of p.games) this.onTrainGame(g);
-    this.syncTotals();
-  }
-
-  /** The generation's test games were played elsewhere: end it with their scores. */
-  finishTest(results: GameResult[]): GenRecord {
-    this.finishGeneration(results);
-    return this.finished!;
   }
 
   private syncTotals(): void {
@@ -261,9 +246,9 @@ export class TrainingRun {
     s.learnerSeed = this.learner.rng.s;
   }
 
-  private finishGeneration(results: GameResult[]): void {
+  private finishGeneration(): void {
     const s = this.state;
-    const ev = summarize(results);
+    const ev = summarize(this.evaluator!.results);
     this.evaluator = null;
     const isChampion = !s.champion || ev.avg > s.champion.avg;
     this.syncTotals();
