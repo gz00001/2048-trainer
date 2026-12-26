@@ -1,19 +1,21 @@
 /*
  * Exact endgame tables: how likely is it to make the next big tile while the largest ones stay where they are?
  *
- *   six in place   A B C D     five in place   A B C D
- *                  E F . .                     E . . .
- *                  . . . .                     . . . .
- *                  . . . .                     . . . .
+ *   six in place   A B C D     five in place   A B C D     seven in place   A B C D
+ *                  E F . .                     E . . .                      E F G .
+ *                  . . . .                     . . . .                      . . . .
+ *                  . . . .                     . . . .                      . . . .
  *
- * With six in place, a board is worth the chance of making tile T in the ten free cells. With five in place it is the
- * chance of making T twice: once in F's cell, and then again. No move may shift a tile that is in place, so the chances
- * are a little low: a player who may do that for a moment does better.
+ * With six or seven in place, a board is worth the chance of making tile T in the free cells. With five in place it is
+ * the chance of making T twice: once in F's cell, and then again. No move may shift a tile that is in place, so the
+ * chances are a little low: a player who may do that for a moment does better. Seven in place is the last step to a
+ * 131072: 65536 32768 16384 8192 4096 2048 1024, and another 1024 to make in nine cells.
  *
  * Every board that can come up from an empty start is worked out once and kept. A new tile only ever adds to the sum of
  * the tiles, so no board can come back and a plain depth-first walk is enough.
  *
- * A chance takes 3 bytes: 11 bits to tell boards apart, 1 for "belongs in the bucket before" and 12 for the chance.
+ * A chance takes 3 bytes: 11 bits to tell boards apart, 1 for "belongs in the bucket before" and 12 for the chance,
+ * which is kept as 1 + 4094 times its square root: the chances of the last tiles are small, and need fine steps.
  * 21 of them and their number share the 64 bytes that memory is read in.
  */
 #ifndef ENDGAME_H
@@ -25,15 +27,17 @@
 #include <stdbool.h>
 #include <time.h>
 
-enum { FIVE, SIX, SHAPES }; /* how many are in place */
+enum { FIVE, SIX, SEVEN, SHAPES }; /* how many are in place */
 #define IN_PLACE(shape) (5 + (shape))
-static const char *const SHAPE_NAME[SHAPES] = {"five in place, twice", "six in place"};
-static const u64 FIXED[SHAPES] = {0xFFFFF, 0xFFFFFF};
-/* what they are while a table is made: all different, and none below 1024 */
-static const u64 STAND_IN[SHAPES] = {0xFEDCB, 0xFEDCBA};
+static const char *const SHAPE_NAME[SHAPES] = {"five in place, twice", "six in place", "seven in place"};
+static const u64 FIXED[SHAPES] = {0xFFFFF, 0xFFFFFF, 0xFFFFFFF};
+/* What they are while a table is made: none below 1024, and no two the same side by side. Seven don't fit 4 bits any
+ * other way, and only their places matter. */
+static const u64 STAND_IN[SHAPES] = {0xFEDCB, 0xFEDCBA, 0xFABCDEF};
 
-/* Which T there are tables for: 256 and 512 with five in place, 128 up to 1024 with six. No higher: too many boards. */
-static int lowest[SHAPES] = {8, 7}, highest[SHAPES] = {9, 10};
+/* Which T there are tables for: 256 and 512 with five in place, 128 up to 1024 with six, and 1024 with seven. No higher:
+ * too many boards. */
+static int lowest[SHAPES] = {8, 7, 10}, highest[SHAPES] = {9, 10, 10};
 
 #define SLOTS 21
 #define BUSY 128
@@ -61,7 +65,7 @@ static bool make_room(double gigabytes)
             for (u32 v = 0; v < 65536; v++)
                 packed[T][v] = (v & 15) + T * ((v >> 4 & 15) + T * ((v >> 8 & 15) + T * (v >> 12)));
             first_key[shape][T] = nkeys;
-            nkeys += pow8[T] * T * T * (shape == FIVE ? T : 1);
+            nkeys += pow8[T] * (shape == FIVE ? T * T * T : shape == SIX ? T * T : T); /* 11, 10 or 9 free cells */
         }
     for (key_bits = 20; nkeys > 1ULL << key_bits; key_bits++)
         ;
@@ -87,7 +91,10 @@ static inline u64 key(u64 b, int T, int shape)
 }
 static inline u64 bucket_of(u64 k) { return (unsigned __int128)k * nbuckets >> key_bits; }
 
-/* 0: not there, otherwise 1 + 4094 times the chance */
+static inline int encode(float chance) { return 1 + (int)(sqrtf(chance) * 4094 + 0.5f); }
+static inline float decode(int c) { float root = (c - 1) / 4094.0f; return root * root; }
+
+/* 0: not there, otherwise the chance, encoded */
 static inline int find(u64 k)
 {
     u64 at = bucket_of(k);
@@ -167,13 +174,14 @@ static inline float chance(u64 b, int T, int shape, u64 *rng)
     b = (b & ~FIXED[shape]) | STAND_IN[shape];
     u64 k = key(b, T, shape);
     int c = find(k);
-    return c ? (c - 1) / 4094.0f : complete ? 0 : work_out(b, k, T, shape, rng);
+    return c ? decode(c) : complete ? 0 : work_out(b, k, T, shape, rng);
 }
 
-/* and once T has just been made: with six in place that was all, with five it must be in F's cell, and one more to go */
+/* and once T has just been made: with six or seven in place that was all, with five it must be in F's cell, and one more
+ * to go */
 static inline float made(u64 b, int T, int shape, u64 *rng)
 {
-    if (shape == SIX)
+    if (shape != FIVE)
         return 1;
     return (at_least(b, T) & ~FIXED[FIVE]) == 8ULL << 20 ? chance(b, T, SIX, rng) : 0;
 }
@@ -211,22 +219,22 @@ static float work_out(u64 b, u64 k, int T, int shape, u64 *rng)
         int c = find(todo[i].key);
         if (!c)
             todo[left++] = todo[i];
-        else if ((c - 1) / 4094.0f > best[todo[i].spawn])
-            best[todo[i].spawn] = (c - 1) / 4094.0f;
+        else if (decode(c) > best[todo[i].spawn])
+            best[todo[i].spawn] = decode(c);
     }
     for (int i = 0, turn = left ? next_random64(rng) % left : 0; i < left; i++) {
         child_t *t = &todo[(i + turn) % left];
         if (best[t->spawn] >= 1)
             continue;
         int c = find(t->key);
-        float v = c ? (c - 1) / 4094.0f : work_out(t->board, t->key, T, shape, rng);
+        float v = c ? decode(c) : work_out(t->board, t->key, T, shape, rng);
         if (v > best[t->spawn])
             best[t->spawn] = v;
     }
     for (int i = 0; i < spawns; i++)
         sum += best[i] * (i & 1 ? 0.1f : 0.9f);
     sum = spawns ? sum * 2 / spawns : 0;
-    keep(k, 1 + (int)(sum * 4094 + 0.5f));
+    keep(k, encode(sum));
     return sum;
 }
 
@@ -268,7 +276,7 @@ static void prune(float least)
         bucket_t *b = &buckets[at % nbuckets], *before = &buckets[(at + nbuckets - 1) % nbuckets];
         int n = 0;
         for (int j = 0; j < b->used; j++) {
-            if ((((b->mid[j] & 15) << 8 | b->low[j]) - 1) / 4094.0f < least)
+            if (decode((b->mid[j] & 15) << 8 | b->low[j]) < least)
                 continue;
             if (at && b->mid[j] & 16 && before->used < SLOTS) {
                 int to = before->used++;
@@ -288,23 +296,27 @@ static void prune(float least)
     boards_kept = left;
 }
 
-/* All of them. The largest T first, because most of its boards have next to no chance and make room for the others. And
- * six in place before five, which need them. */
+/* All of them. The largest T first, because most of its boards have next to no chance and make room for the others; but
+ * not the last step to a 131072, where every chance is small. And six in place before five, which need them. */
 static void build_tables(int threads, bool tell)
 {
-    for (int T = highest[SIX]; T >= lowest[SIX]; T--)
-        for (int shape = SIX; shape >= FIVE; shape--) {
+    int top = 0, bottom = 15;
+    for (int shape = 0; shape < SHAPES; shape++)
+        top = highest[shape] > top ? highest[shape] : top, bottom = lowest[shape] < bottom ? lowest[shape] : bottom;
+    for (int T = top; T >= bottom; T--)
+        for (int i = 0; i < SHAPES; i++) {
+            const int shape = (const int[]){SIX, SEVEN, FIVE}[i];
             struct timespec a, z;
             long long before = boards_kept;
             if (T < lowest[shape] || T > highest[shape])
                 continue;
             clock_gettime(CLOCK_MONOTONIC, &a);
             build_table(T, shape, threads);
+            if (T >= 10 && shape == SIX)
+                prune(0.005f);
             clock_gettime(CLOCK_MONOTONIC, &z);
             if (tell)
                 printf("%s, making %d: %.0f million boards in %ld s\n", SHAPE_NAME[shape], 1 << T, (boards_kept - before) / 1e6, (long)(z.tv_sec - a.tv_sec));
-            if (T >= 10)
-                prune(0.005f);
         }
     complete = true;
 }

@@ -29,13 +29,16 @@ static u64 board(const int *tile, int n)
 }
 #define BOARD(...) board((int[]){__VA_ARGS__}, sizeof((int[]){__VA_ARGS__}) / sizeof(int))
 
+/* the same with a 65536 at `wall`, written as `label` */
+static u64 walled(u64 b, int wall, int label) { return (b & ~(15ULL << 4 * wall)) | (u64)label << 4 * wall; }
+
 static void check_halving(void)
 {
-    OK(halved(BOARD(8192, 4096, 2, 0, 2)) == BOARD(8192, 4096, 2, 0, 2), "an 8192 stays");
-    OK(halved(BOARD(16384, 8192, 2048, 4)) == BOARD(8192, 4096, 2048, 4), "above the gap");
-    OK(halved(BOARD(32768, 16384, 2048, 4)) == BOARD(8192, 4096, 2048, 4), "twice");
-    OK(halved(BOARD(32768, 16384, 8192, 4096, 2048, 512)) == BOARD(8192, 4096, 2048, 1024, 512, 256), "gap after gap");
-    OK(halved(BOARD(16384, 8192, 8192, 4096, 2048)) == BOARD(8192, 4096, 4096, 2048, 1024), "a pair stays a pair");
+    OK(halved(BOARD(8192, 4096, 2, 0, 2), NO_WALL) == BOARD(8192, 4096, 2, 0, 2), "an 8192 stays");
+    OK(halved(BOARD(16384, 8192, 2048, 4), NO_WALL) == BOARD(8192, 4096, 2048, 4), "above the gap");
+    OK(halved(BOARD(32768, 16384, 2048, 4), NO_WALL) == BOARD(8192, 4096, 2048, 4), "twice");
+    OK(halved(BOARD(32768, 16384, 8192, 4096, 2048, 512), NO_WALL) == BOARD(8192, 4096, 2048, 1024, 512, 256), "gap after gap");
+    OK(halved(BOARD(16384, 8192, 8192, 4096, 2048), NO_WALL) == BOARD(8192, 4096, 4096, 2048, 1024), "a pair stays a pair");
     for (int n = 0; n < 200000; n++) { /* the same moves are possible, and they do the same to the halved board */
         u64 b = 0, after[4], small[4];
         int reward[4], small_reward[4];
@@ -43,7 +46,7 @@ static void check_halving(void)
             u64 z = next_random64(&seed);
             b |= (z % 3 ? z >> 8 & 7 : (z >> 8) % 16) << 4 * k;
         }
-        u64 h = halved(b);
+        u64 h = halved(b, NO_WALL);
         all_moves(b, after, reward);
         all_moves(h, small, small_reward);
         for (int d = 0; d < 4; d++) {
@@ -51,29 +54,107 @@ static void check_halving(void)
             OK(empty_cells(after[d]) == empty_cells(small[d]), "move %d of %016llx, halved %016llx", d, (long long)b, (long long)h);
         }
     }
+    /* a 65536 is halved too, whatever its label */
+    OK(halved(walled(BOARD(0, 32768, 2048, 4), 0, 3), (wall_t){0, 3}) == BOARD(8192, 4096, 2048, 4), "a 65536");
+    OK(halved(walled(BOARD(0, 32768, 16384, 8192, 512, 2), 0, 14), (wall_t){0, 14}) == BOARD(8192, 4096, 2048, 1024, 512, 2), "a 65536 and its row");
+}
+
+/* the slow game that knows every tile against the fast one */
+static void check_slide(void)
+{
+    for (int n = 0; n < 200000; n++) {
+        uint8_t cells[16], out[16];
+        u64 b = 0, after[4];
+        int reward[4];
+        for (int k = 0; k < 16; k++) {
+            u64 z = next_random64(&seed);
+            cells[k] = z % 3 ? z >> 8 & 7 : (z >> 8) % 15; /* no two 32768, which make a 65536 */
+            b |= (u64)cells[k] << 4 * k;
+        }
+        all_moves(b, after, reward);
+        for (int d = 0; d < 4; d++) {
+            int points = play_move(cells, d, out);
+            u64 mine = 0;
+            for (int k = 0; k < 16; k++)
+                mine |= (u64)out[k] << 4 * k;
+            OK(points == reward[d] && (points < 0 || mine == after[d]), "move %d of %016llx", d, (long long)b);
+        }
+    }
+    uint8_t two[16] = {15, 15}, out[16];
+    OK(play_move(two, LEFT, out) == 65536 && out[0] == 16 && !out[1], "two 32768 make a 65536");
+    two[1] = 16, two[0] = 16;
+    OK(play_move(two, RIGHT, out) == 131072 && out[3] == 17, "and two 65536 a 131072");
+}
+
+/* A 65536 stays where it is, unless nothing else can move. */
+static void check_wall(void)
+{
+    mind_t m = new_mind();
+    bool by_table;
+    uint8_t one[16] = {16, [5] = 1}, two[16] = {16, 16}, out[16];
+    int d = decide(&m, one, &by_table);
+    OK(d == UP || d == LEFT, "moves the 65536: %d", d);
+    one[5] = 0, one[1] = 1;
+    d = decide(&m, one, &by_table);
+    OK(d == RIGHT || d == DOWN, "can't move at all: %d", d);
+    OK(play_move(two, decide(&m, two, &by_table), out) == 131072, "doesn't join two 65536");
+
+    /* a new 32768 beside a 65536 can't join it, so a move that only does that isn't possible */
+    uint8_t beside[16] = {16, 15, 14, 13, [4] = 12, 11, 10, 9, [8] = 8, 7, 6, 5, [12] = 4, 3, 2, 1};
+    OK(decide(&m, beside, &by_table) == -1, "a full board of different tiles has a move");
+    uint8_t join[16] = {16, 15, [4] = 1, 1};
+    d = decide(&m, join, &by_table);
+    OK(d == LEFT || d == RIGHT, "doesn't join the two 2s: %d", d);
+
+    for (int g = 0, moved = 0; g < 300; g++) { /* whole games behind a wall, with any network */
+        uint8_t b[16] = {[3] = 16};
+        for (int n = 0; n < 2000; n++) {
+            bool could_stay = false;
+            new_tile(b, &seed);
+            for (int k = 0; k < 4; k++)
+                could_stay |= play_move(b, k, out) >= 0 && out[3] == 16;
+            d = decide(&m, b, &by_table);
+            if (d < 0)
+                break;
+            OK(play_move(b, d, out) >= 0, "a move that isn't possible");
+            if (out[3] != 16) {
+                OK(!could_stay, "moves the 65536 when it didn't have to");
+                moved++;
+                break;
+            }
+            memcpy(b, out, 16);
+        }
+        OK(g < 299 || moved > 0, "never had to move it");
+    }
+    free(m.seen);
 }
 
 /* Following the tables must work as often as they promise, in every turn of the board. It has worked when seven tiles are
- * T or larger: the six in place and a new one, or the five and two new ones. */
-static void check_promise(const char *what, u64 start, int T, int shape)
+ * T or larger: the six in place and a new one, or the five and two new ones; or eight, with seven in place. */
+static void check_promise(const char *what, u64 start, int T, int shape, wall_t wall)
 {
     enum { GAMES = 40000 };
     u64 none = 0;
     float promised = chance(start, T, shape, &none);
-    int worked = 0;
+    int worked = 0, wanted = shape == FIVE ? 7 : IN_PLACE(shape) + 1;
     for (int g = 0; g < GAMES; g++) {
         u64 b = turned(start, g % 8), after[4];
         int reward[4], move, top = max_tile(b);
+        wall_t here = wall;
+        if (wall.cell >= 0)
+            here.cell = __builtin_ctzll(turned(15ULL << 4 * wall.cell, g % 8)) / 4;
         for (;;) {
             b = spawn_fast(b, &seed);
             all_moves(b, after, reward);
+            float p = 0;
             move = -1;
-            table_move(b, after, reward, &move);
-            if (move < 0)
+            table_move(b, after, reward, here, &move, &p);
+            if (move < 0 || p <= 0) /* the tables know no way: the network takes over */
                 break;
             b = after[move];
             OK(max_tile(b) == top, "%s: moves the largest tile", what);
-            if (__builtin_popcountll(at_least(b, T)) == 7) {
+            OK(here.cell < 0 || cell_of(b, here.cell) == here.label, "%s: moves the 65536", what);
+            if (__builtin_popcountll(at_least(b, T)) == wanted) {
                 worked++;
                 break;
             }
@@ -86,12 +167,15 @@ static void check_promise(const char *what, u64 start, int T, int shape)
 
 static void check_table_moves(void)
 {
-    lowest[FIVE] = highest[FIVE] = lowest[SIX] = 4, highest[SIX] = 5;
+    lowest[FIVE] = highest[FIVE] = lowest[SIX] = 4, highest[SIX] = lowest[SEVEN] = highest[SEVEN] = 5;
     OK(make_room(0.03), "no room for the small tables");
     build_tables(4, false);
-    check_promise("six in place, making a 32", BOARD(32768, 16384, 8192, 4096, 2048, 32, 2), 5, SIX);
-    check_promise("six in another order", BOARD(8192, 16384, 32, 4096, 2048, 32768, 2), 5, SIX);
-    check_promise("five in place, making a 16 twice", BOARD(32768, 16384, 8192, 4096, 32, 0, 2), 4, FIVE);
+    check_promise("six in place, making a 32", BOARD(32768, 16384, 8192, 4096, 2048, 32, 2), 5, SIX, NO_WALL);
+    check_promise("six in another order", BOARD(8192, 16384, 32, 4096, 2048, 32768, 2), 5, SIX, NO_WALL);
+    check_promise("five in place, making a 16 twice", BOARD(32768, 16384, 8192, 4096, 32, 0, 2), 4, FIVE, NO_WALL);
+    /* a 65536 in the corner, written as a 1024, which is nowhere else and can't be made here */
+    check_promise("seven in place with a 65536, making a 32", walled(BOARD(0, 32768, 16384, 8192, 4096, 2048, 32, 0, 0, 2), 0, 10), 5, SEVEN, (wall_t){0, 10});
+    check_promise("six in place with a 65536", walled(BOARD(0, 32768, 16384, 8192, 4096, 32, 0, 0, 0, 2), 0, 10), 5, SIX, (wall_t){0, 10});
 
     /* boards that the tables have nothing to say about */
     const struct {
@@ -107,14 +191,22 @@ static void check_table_moves(void)
         u64 after[4];
         int reward[4], move = -1;
         all_moves(no[i].b, after, reward);
-        OK(!table_move(no[i].b, after, reward, &move) && move < 0, "%s: not for the tables", no[i].what);
+        OK(!table_move(no[i].b, after, reward, NO_WALL, &move, NULL) && move < 0, "%s: not for the tables", no[i].what);
     }
+    /* a 65536 that isn't among the tiles in place takes a cell that the tables count as free */
+    u64 b = walled(BOARD(32768, 16384, 8192, 4096, 2048, 32, 0, 0, 0, 2), 15, 10), after[4];
+    int reward[4], move = -1;
+    all_moves(b, after, reward);
+    OK(!table_move(b, after, reward, (wall_t){15, 10}, &move, NULL) && move < 0, "a 65536 outside: not for the tables");
 }
 
 int main(void)
 {
     build_rows();
+    build_sets(STAGES, NSTAGES); /* a network that knows nothing */
     check_halving();
+    check_slide();
+    check_wall();
     check_table_moves();
     printf("all good\n");
     return 0;

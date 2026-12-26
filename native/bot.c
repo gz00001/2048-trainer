@@ -1,6 +1,6 @@
 /*
- * Plays for the largest tiles: the network, looking one tile ahead, and exact endgame tables (endgame.h) once the five
- * or six largest tiles are in place.
+ * Plays 2048 for the largest tiles: the network, looking ahead, and exact endgame tables (endgame.h) once the five, six
+ * or seven largest tiles are in place. Once there is a 65536 it stays where it is, as a wall, until a second one joins it.
  *
  *   gcc -O3 -mcpu=native -fno-strict-aliasing -o bot bot.c -lpthread -lm
  *   ./bot best.net --socket /run/user/1000/bot.sock     answers whoever connects: a board in, a move out
@@ -8,10 +8,20 @@
  *
  * --tables   how many GB the endgame tables may take (default 3.1, which holds all of them; 0 is none)
  * --threads  how many processor cores to use (default 4)
+ * --look     how many tiles to look ahead (default 1)
+ * and with --games:
  * --seed     which games (default 1)
+ * --start FILE              start from the boards in FILE, one a line, instead of an empty board
+ * --until N                 stop a game once its tiles add up to N or more (below 32: once it has a tile of 2^N)
+ * --keep-at N,... --pool P  add each game's board to P-N.txt when its tiles first add up to N or more (below 32, the
+ *                           same as for --until)
+ * --plan FILE               several of these one after the other, a line each (`--games 300 --look 2 ...`), with the
+ *                           tables made only once
+ * TRACE=1 in the environment prints every move of the first game.
  *
- * On the socket a board is 8 bytes, 4 bits for each cell as in engine.h. The answer is one character: 0 up, 1 right,
- * 2 down, 3 left, 4 no move left, and 8 more if the move is from the tables.
+ * A board is 16 bytes, one for each cell in engine.h's order: the power of two of its tile, 0 if it is empty, 16 for a
+ * 65536. In a file it is 16 digits in base 32, the last cell first. The answer is one character: 0 up, 1 right, 2 down,
+ * 3 left, 4 no move left, and 8 more if the move is from the tables.
  */
 #define _GNU_SOURCE
 #include "endgame.h"
@@ -19,7 +29,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 
-static int threads = 4;
+static int threads = 4, look = 1;
 static u64 which = 1;
 
 static double now(void)
@@ -36,12 +46,91 @@ static void on_all_cores(void *(*work)(void *))
     for (int i = 0; i < threads; i++)
         pthread_join(t[i], NULL);
 }
-static int sum_of(u64 b)
+static inline int cell_of(u64 b, int k) { return b >> 4 * k & 15; }
+
+/* ---- the game, with every tile there can be ---- */
+
+/* Moves the tiles of b one way, as the game does (0 up, 1 right, 2 down, 3 left), and returns the points, or -1 if
+ * nothing moves. Slow, but it knows every tile. */
+static int play_move(const uint8_t *b, int d, uint8_t *out)
+{
+    int points = 0;
+    bool moved = false;
+    for (int lane = 0; lane < 4; lane++) {
+        int at[4], line[4], n = 0, m = 0;
+        for (int i = 0; i < 4; i++) {
+            at[i] = d == UP ? lane + 4 * i : d == DOWN ? lane + 4 * (3 - i) : d == LEFT ? 4 * lane + i : 4 * lane + 3 - i;
+            if (b[at[i]])
+                line[n++] = b[at[i]];
+        }
+        for (int i = 0; i < n; i++, m++)
+            if (i + 1 < n && line[i] == line[i + 1])
+                points += 1 << (line[i] + 1), line[m] = line[i++] + 1;
+            else
+                line[m] = line[i];
+        for (int i = 0; i < 4; i++) {
+            int tile = i < m ? line[i] : 0;
+            moved |= b[at[i]] != tile;
+            out[at[i]] = tile;
+        }
+    }
+    return moved ? points : -1;
+}
+static int total_of(const uint8_t *b)
 {
     int sum = 0;
-    for (; b; b >>= 4)
-        sum += b & 15 ? 1 << (b & 15) : 0;
+    for (int k = 0; k < 16; k++)
+        sum += b[k] ? 1 << b[k] : 0;
     return sum;
+}
+static int largest(const uint8_t *b)
+{
+    int top = 0;
+    for (int k = 0; k < 16; k++)
+        top = b[k] > top ? b[k] : top;
+    return top;
+}
+/* as the game does: an empty cell, each as likely, and a 4 one time in ten */
+static void new_tile(uint8_t *b, u64 *rng)
+{
+    int empty[16], n = 0;
+    for (int k = 0; k < 16; k++)
+        if (!b[k])
+            empty[n++] = k;
+    u64 z = next_random64(rng);
+    if (n)
+        b[empty[(z >> 32) * n >> 32]] = (u32)z < FOURS ? 2 : 1;
+}
+static const char DIGITS[] = "0123456789abcdefghijklmnopqrstuv";
+static bool read_board(const char *text, uint8_t *b)
+{
+    for (int k = 0; k < 16; k++) {
+        const char *digit = text[k] ? strchr(DIGITS, text[k]) : NULL;
+        if (!digit)
+            return false;
+        b[15 - k] = digit - DIGITS;
+    }
+    return true;
+}
+static void write_board(const uint8_t *b, char *text)
+{
+    for (int k = 0; k < 16; k++)
+        text[k] = DIGITS[b[15 - k]];
+    text[16] = 0;
+}
+
+/* ---- a 65536 ----
+ * Nothing but another 65536 merges with it, so until the very end it is only in the way: it stays where it is, as a
+ * wall, and the other 15 cells are played as usual. In its 4 bits it is written as a tile that is nowhere else on the
+ * board, its label, and no move may change that cell. Not as a 32768 if it can be helped: two of those become a
+ * 32768 again in engine.h, and the cell wouldn't change. */
+typedef struct {
+    int cell, label; /* cell -1: there is none */
+} wall_t;
+#define NO_WALL ((wall_t){-1, 0})
+static inline bool allowed(u64 after, int reward, wall_t wall)
+{
+    return reward >= 0 && (wall.cell < 0 || cell_of(after, wall.cell) == wall.label);
 }
 
 /* 32768 16384 2048 looks like 16384 8192 2048, and like 8192 4096 2048: halving all tiles above a gap changes nothing
@@ -49,7 +138,7 @@ static int sum_of(u64 b)
  * the board halved as often as that takes. Every round of the game, to 32768, 49152, 57344 and so on, then looks like
  * the one it knows best. */
 #define HALVE_FROM 14
-static u64 halved(u64 b)
+static u64 halved_fast(u64 b)
 {
     for (int top; (top = max_tile(b)) >= HALVE_FROM;) {
         u32 there = 0;
@@ -67,29 +156,62 @@ static u64 halved(u64 b)
     return b;
 }
 
+/* the same with a wall, which is a 65536 */
+static u64 halved(u64 b, wall_t wall)
+{
+    if (wall.cell < 0)
+        return halved_fast(b);
+    int v[16];
+    u64 small = 0;
+    for (int k = 0; k < 16; k++)
+        v[k] = k == wall.cell ? 16 : cell_of(b, k);
+    for (;;) {
+        int top = 0, gap;
+        u32 there = 0;
+        for (int k = 0; k < 16; k++)
+            there |= 1u << v[k], top = v[k] > top ? v[k] : top;
+        if (top < HALVE_FROM)
+            break;
+        for (gap = top - 1; gap && there >> gap & 1; gap--)
+            ;
+        if (!gap)
+            break; /* every tile from 2 up: a full board, and nothing can move */
+        for (int k = 0; k < 16; k++)
+            v[k] -= v[k] > gap;
+    }
+    for (int k = 0; k < 16; k++)
+        small |= (u64)(v[k] < 15 ? v[k] : 15) << 4 * k;
+    return small;
+}
+
 /* ---- the network's move ---- */
 
 #define SEEN 14 /* bits: how many positions a search remembers */
+#define WON 1e9f /* a second 65536 beside the first */
 typedef struct {
     u64 board;
     int look;
     float value;
 } seen_t;
+typedef struct { /* what one game's moves are worked out with */
+    seen_t *seen;
+    wall_t wall;
+} mind_t;
 
-static float after_move(seen_t *seen, u64 b, int look);
+static float after_move(mind_t *m, u64 b, int look);
 
 /* What the best move from here brings, its reward included; 0 if there is none. Looks `look` tiles ahead. */
-static float best_move(seen_t *seen, u64 b, int look, int *move)
+static float best_move(mind_t *m, u64 b, int look, int *move)
 {
     u64 after[4], small[4];
     int reward[4], small_reward[4], best = -1;
     float top = 0;
     all_moves(b, after, reward);
-    all_moves(halved(b), small, small_reward); /* the same moves, with rewards that fit the network's values */
+    all_moves(halved(b, m->wall), small, small_reward); /* the same moves, with rewards that fit the network's values */
     for (int d = 0; d < 4; d++) {
-        if (reward[d] < 0)
+        if (!allowed(after[d], reward[d], m->wall))
             continue;
-        float v = small_reward[d] + after_move(seen, after[d], look);
+        float v = m->wall.cell >= 0 && reward[d] >= 65536 ? WON : small_reward[d] + after_move(m, after[d], look);
         if (best < 0 || v > top)
             top = v, best = d;
     }
@@ -98,24 +220,24 @@ static float best_move(seen_t *seen, u64 b, int look, int *move)
     return top;
 }
 /* the network's value, or the average over every tile that can come */
-static float after_move(seen_t *seen, u64 b, int look)
+static float after_move(mind_t *m, u64 b, int look)
 {
     if (!look) {
         u32 ix[LOOKUPS];
         int fresh;
-        look_up(halved(b), ix);
+        look_up(halved(b, m->wall), ix);
         fetch(ix);
         return value(ix, &fresh);
     }
-    seen_t *s = &seen[(b ^ (u64)look << 60) * 0x9E3779B97F4A7C15ULL >> (64 - SEEN)];
+    seen_t *s = &m->seen[(b ^ (u64)look << 60) * 0x9E3779B97F4A7C15ULL >> (64 - SEEN)];
     if (s->board == b && s->look == look)
         return s->value;
     float twos = 0, fours = 0;
     u64 empty = empty_cells(b);
     for (u64 e = empty; e; e &= e - 1) {
         u64 cell = e & -e;
-        twos += best_move(seen, b | cell, look - 1, NULL);
-        fours += best_move(seen, b | cell << 1, look - 1, NULL);
+        twos += best_move(m, b | cell, look - 1, NULL);
+        fours += best_move(m, b | cell << 1, look - 1, NULL);
     }
     float v = (0.9f * twos + 0.1f * fours) / __builtin_popcountll(empty);
     *s = (seen_t){b, look, v};
@@ -133,76 +255,132 @@ static inline u64 turned(u64 b, int turn)
     return turn & 2 ? mirror(b) : b;
 }
 
-/* The best move by the tables, if in one of the turns of the board the five or six largest tiles are in place: all
- * different, and the smallest one where another can get to it, so not in the corner or beside it in the row. Returns if its chance is good enough to follow it.
- * The last step to a 65536, a second 1024 beside 32768 16384 8192 4096 2048 1024, is worth trying at any chance. */
+/* The best move by the tables, if in one of the turns of the board the five, six or seven largest tiles are in place:
+ * all different, the wall among them if there is one, and the smallest where another can get to it. Returns if its
+ * chance is good enough to follow it. The last 1024 of a full row of big tiles is worth trying at a much smaller chance,
+ * and the very last step to a 131072 at any. */
 #define FOLLOW 0.1f
 #define FOLLOW_AT_THE_END 0.01f
-static bool table_move(u64 b, const u64 after[4], const int reward[4], int *move)
+static bool table_move(u64 b, const u64 after[4], const int reward[4], wall_t wall, int *move, float *its_chance)
 {
-    float best = -1;
-    bool end = false;
+    float best = -1, need = 1;
     if (!buckets)
         return false;
     for (int shape = 0; shape < SHAPES; shape++)
         for (int turn = 0; turn < 8; turn++) {
             const u64 mask = FIXED[shape], x = turned(b, turn);
-            const int last = IN_PLACE(shape) - 1;
-            int smallest = 16, where = 0, T;
+            const int last = IN_PLACE(shape) - 1, at_wall = wall.cell < 0 ? -1 : __builtin_ctzll(turned(15ULL << 4 * wall.cell, turn)) / 4;
+            int smallest = 99, where = 0, T;
             u32 seen = 0;
+            if (at_wall > last)
+                continue;
             for (int i = 0; i <= last; i++) {
-                int v = x >> 4 * i & 15;
+                int v = i == at_wall ? 16 : cell_of(x, i);
                 seen |= 1u << v;
                 if (v < smallest)
                     smallest = v, where = i;
             }
-            /* six in place need one more like the last, five two that are half as large */
-            T = shape == SIX ? smallest : smallest - 1;
+            /* six or seven in place need one more like the last, five two that are half as large */
+            T = shape == FIVE ? smallest - 1 : smallest;
             T = T < highest[shape] ? T : highest[shape];
             if (T < lowest[shape] || __builtin_popcount(seen) != last + 1 || at_least(x, T) & ~mask)
                 continue;
-            if (where < (shape == SIX ? 2 : 4))
+            if (where < (shape == FIVE ? 4 : shape == SIX ? 2 : 3)) /* walled in by the others */
                 continue;
             for (int d = 0; d < 4; d++) {
                 u64 a = turned(after[d], turn), none = 0;
-                if (reward[d] < 0)
+                if (!allowed(after[d], reward[d], wall))
                     continue;
                 float p = (a & mask) != (x & mask) ? 0 : at_least(a, T) & ~mask ? made(a, T, shape, &none) : chance(a, T, shape, &none);
                 if (p > best)
-                    best = p, *move = d, end = shape == SIX && smallest == 10;
+                    best = p, *move = d, need = shape == SEVEN ? 0 : T == 10 && shape == SIX ? FOLLOW_AT_THE_END : FOLLOW;
             }
         }
-    return best >= (end ? FOLLOW_AT_THE_END : FOLLOW);
+    if (its_chance)
+        *its_chance = best;
+    return best > 0 && best >= need;
 }
 
 /* the move for a board, or -1 */
-static int choose(seen_t *seen, u64 b, const u64 after[4], const int reward[4], bool *by_table)
+static int choose(mind_t *m, u64 b, const u64 after[4], const int reward[4], bool *by_table)
 {
     int move;
-    *by_table = table_move(b, after, reward, &move);
+    *by_table = table_move(b, after, reward, m->wall, &move, NULL);
     if (!*by_table)
-        best_move(seen, b, 1, &move);
+        best_move(m, b, look, &move);
     return move;
 }
+
+/* any move that is possible, the one with the most points first; -1 if there is none */
+static int any_move(const uint8_t *b)
+{
+    uint8_t out[16];
+    int best = -1, most = -1;
+    for (int d = 0; d < 4; d++) {
+        int points = play_move(b, d, out);
+        if (points > most)
+            most = points, best = d;
+    }
+    return best;
+}
+
+/* the move for a board with any tiles, or -1 */
+static int decide(mind_t *m, const uint8_t *cells, bool *by_table)
+{
+    uint8_t b[16];
+    int walls = 0;
+    u32 there = 0;
+    wall_t wall = NO_WALL;
+    *by_table = false;
+    memcpy(b, cells, 16);
+    for (int k = 0; k < 16; k++)
+        if (b[k] >= 16)
+            walls++, wall.cell = k;
+        else
+            there |= 1u << b[k];
+    if (walls > 1) /* two 65536 */
+        return any_move(cells);
+    if (walls) {
+        for (wall.label = 14; wall.label && there >> wall.label & 1; wall.label--)
+            ;
+        if (!wall.label && !(there >> 15 & 1))
+            wall.label = 15;
+        if (!wall.label) /* the board is full of different tiles */
+            return any_move(cells);
+        b[wall.cell] = wall.label;
+    }
+    if (wall.cell != m->wall.cell || wall.label != m->wall.label) { /* a board can mean something else now */
+        memset(m->seen, 0, sizeof *m->seen << SEEN);
+        m->wall = wall;
+    }
+    u64 packed = 0, after[4];
+    int reward[4];
+    bool some = false;
+    for (int k = 0; k < 16; k++)
+        packed |= (u64)b[k] << 4 * k;
+    all_moves(packed, after, reward);
+    for (int d = 0; d < 4; d++)
+        some |= allowed(after[d], reward[d], wall);
+    return some ? choose(m, packed, after, reward, by_table) : any_move(cells); /* only the wall can move: too bad */
+}
+static mind_t new_mind(void) { return (mind_t){calloc(1 << SEEN, sizeof(seen_t)), NO_WALL}; }
 
 /* ---- answering ---- */
 
 static void *answer(void *arg)
 {
     int line = (intptr_t)arg;
-    seen_t *seen = calloc(1 << SEEN, sizeof *seen);
-    u64 b, after[4];
-    int reward[4];
-    while (recv(line, &b, sizeof b, MSG_WAITALL) == sizeof b) {
+    mind_t m = new_mind();
+    uint8_t cells[16];
+    while (recv(line, cells, sizeof cells, MSG_WAITALL) == sizeof cells) {
         bool by_table;
-        all_moves(b, after, reward);
-        int d = choose(seen, b, after, reward, &by_table);
+        int d = decide(&m, cells, &by_table);
         char c = '0' + (d < 0 ? 4 : d + 8 * by_table);
         if (send(line, &c, 1, MSG_NOSIGNAL) != 1)
             break;
     }
     close(line);
-    free(seen);
+    free(m.seen);
     return NULL;
 }
 static int serve(const char *path)
@@ -231,75 +409,205 @@ static int serve(const char *path)
 
 /* ---- how far does it get? ---- */
 
-static int ngames;
+static int ngames, until, nstarts, nkeep, keep_at[16];
+static uint8_t (*starts)[16];
+static FILE *pool[16];
+static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_int next_game;
-static int *totals; /* the sum of the tiles at the end; 65536 once it has made one */
+static int *totals, *tops; /* each game's tiles at the end: their sum, and the largest */
 static _Atomic long long played, by_tables;
+
+static bool trace; /* every move of the first game, on stderr */
+static bool reached(const uint8_t *b, int n) { return n < 32 ? largest(b) >= n : total_of(b) >= n; }
 
 static void *play_games(void *arg)
 {
-    seen_t *seen = calloc(1 << SEEN, sizeof *seen);
+    mind_t m = new_mind();
     for (int g; (g = atomic_fetch_add(&next_game, 1)) < ngames;) {
-        u64 seed = which << 40 | (u64)g << 16, b = spawn_fast(spawn_fast(0, &seed), &seed), after[4];
-        int reward[4], n = 0, tabled = 0;
-        while (!totals[g]) {
+        u64 rng = which << 40 | (u64)g << 16 | 1;
+        uint8_t b[16] = {0};
+        int n = 0, tabled = 0, kept = 0;
+        if (nstarts)
+            memcpy(b, starts[g % nstarts], 16);
+        else
+            new_tile(b, &rng), new_tile(b, &rng);
+        while (largest(b) < 17 && (!until || !reached(b, until))) {
             bool by_table;
-            all_moves(b, after, reward);
-            int d = choose(seen, b, after, reward, &by_table);
-            if (d < 0 || reward[d] >= 65536)
-                totals[g] = d < 0 ? sum_of(b) : 65536;
-            else
-                b = spawn_fast(after[d], &seed);
+            int d = decide(&m, b, &by_table);
+            if (d < 0 || play_move(b, d, b) < 0)
+                break;
+            new_tile(b, &rng);
             n++, tabled += by_table;
+            if (trace && !g) {
+                char text[17];
+                write_board(b, text);
+                fprintf(stderr, "%5d %c%s %s\n", n, "urdl"[d], by_table ? " table" : "      ", text);
+            }
+            for (int i = 0; i < nkeep; i++)
+                if (!(kept >> i & 1) && reached(b, keep_at[i])) {
+                    char text[17];
+                    write_board(b, text);
+                    pthread_mutex_lock(&pool_lock);
+                    fprintf(pool[i], "%s\n", text);
+                    fflush(pool[i]);
+                    pthread_mutex_unlock(&pool_lock);
+                    kept |= 1 << i;
+                }
         }
+        totals[g] = total_of(b);
+        tops[g] = largest(b);
         played += n;
         by_tables += tabled;
     }
-    free(seen);
+    free(m.seen);
     return arg;
 }
 static int measure(void)
 {
-    static const int mark[] = {8192, 16384, 24576, 28672, 32768, 49152, 57344, 61440, 63488, 64512, 65536};
+    static const int mark[] = {8192, 16384, 24576, 28672, 32768, 40960, 49152, 57344, 61440, 63488, 64512, 65536, 73728, 81920, 90112, 98304, 114688, 122880, 126976, 129024, 130048, 131072};
     double t = now();
     totals = calloc(ngames, sizeof *totals);
+    tops = calloc(ngames, sizeof *tops);
+    next_game = 0;
+    played = by_tables = 0;
     on_all_cores(play_games);
     t = now() - t;
     printf("%d games in %.0f s, %.0f moves a second, %.0f%% of them by the tables\n", ngames, t, played / t, 100.0 * by_tables / played);
+    if (until) {
+        int n = 0;
+        for (int g = 0; g < ngames; g++)
+            n += until < 32 ? tops[g] >= until : totals[g] >= until;
+        printf("got to %d in %.2f%% of games (%d)\n", until < 32 ? 1 << until : until, 100.0 * n / ngames, n);
+    }
     for (size_t i = 0; i < sizeof mark / sizeof *mark; i++) {
         int n = 0;
         for (int g = 0; g < ngames; g++)
             n += totals[g] >= mark[i];
-        printf("a total of %5d in %6.2f%% of games (%d)\n", mark[i], 100.0 * n / ngames, n);
+        if (n)
+            printf("a total of %6d in %6.2f%% of games (%d)\n", mark[i], 100.0 * n / ngames, n);
     }
+    for (int tile = 13; tile <= 17; tile++) {
+        int n = 0;
+        for (int g = 0; g < ngames; g++)
+            n += tops[g] >= tile;
+        printf("a %6d in %6.2f%% of games (%d)\n", 1 << tile, 100.0 * n / ngames, n);
+    }
+    free(totals);
+    free(tops);
+    return 0;
+}
+static int read_starts(const char *path)
+{
+    char line[100];
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return 0;
+    free(starts);
+    nstarts = 0;
+    starts = malloc(sizeof *starts << 20);
+    while (nstarts < 1 << 20 && fgets(line, sizeof line, f))
+        nstarts += read_board(line, starts[nstarts]);
+    fclose(f);
+    return nstarts;
+}
+
+/* the options of one measurement, or of the whole program; false if one is wrong */
+static const char *net_path, *socket_path;
+static double gigabytes = 3.1;
+static bool options(int argc, char **argv, bool first)
+{
+    const char *start = NULL, *keep = NULL;
+    char *list = NULL;
+    bool wrong = argc % 2;
+    ngames = until = nkeep = 0;
+    nstarts = 0;
+    look = 1;
+    for (int i = 0; i + 1 < argc; i += 2) {
+        char *v = argv[i + 1];
+        if (first && !strcmp(argv[i], "--socket")) socket_path = v;
+        else if (first && !strcmp(argv[i], "--tables")) gigabytes = atof(v);
+        else if (first && !strcmp(argv[i], "--threads")) threads = atoi(v);
+        else if (!strcmp(argv[i], "--games")) ngames = atoi(v);
+        else if (!strcmp(argv[i], "--seed")) which = atoi(v);
+        else if (!strcmp(argv[i], "--look")) look = atoi(v);
+        else if (!strcmp(argv[i], "--start")) start = v;
+        else if (!strcmp(argv[i], "--until")) until = atoi(v);
+        else if (!strcmp(argv[i], "--keep-at")) list = v;
+        else if (!strcmp(argv[i], "--pool")) keep = v;
+        else if (!strcmp(argv[i], "--plan") && first) ;
+        else wrong = true;
+    }
+    if (wrong || threads < 1 || threads > 16 || look < 0 || look > 3 || !list != !keep)
+        return false;
+    if (start && !read_starts(start)) {
+        fprintf(stderr, "no boards in %s\n", start);
+        return false;
+    }
+    for (char *n = list ? strtok(list, ",") : NULL; n && nkeep < 16; n = strtok(NULL, ",")) {
+        char path[4096];
+        keep_at[nkeep] = atoi(n);
+        snprintf(path, sizeof path, "%s-%d.txt", keep, keep_at[nkeep]);
+        if (!(pool[nkeep++] = fopen(path, "a"))) {
+            perror(path);
+            return false;
+        }
+    }
+    return true;
+}
+static void close_pools(void)
+{
+    for (int i = 0; i < nkeep; i++)
+        fclose(pool[i]);
+}
+/* each line of a plan is one measurement */
+static int follow(const char *plan)
+{
+    char line[2048];
+    FILE *f = fopen(plan, "r");
+    if (!f) {
+        perror(plan);
+        return 1;
+    }
+    while (fgets(line, sizeof line, f)) {
+        char *argv[64];
+        int argc = 0;
+        for (char *w = strtok(line, " \t\n"); w && argc < 64; w = strtok(NULL, " \t\n"))
+            argv[argc++] = w;
+        if (!argc || argv[0][0] == '#')
+            continue;
+        for (int i = 0; i < argc; i++)
+            printf("%s%s", i ? " " : "== ", argv[i]);
+        printf("\n");
+        if (!options(argc, argv, false) || ngames < 1) {
+            printf("that line is wrong\n");
+            continue;
+        }
+        measure();
+        close_pools();
+    }
+    fclose(f);
     return 0;
 }
 
 int main(int argc, char **argv)
 {
-    const char *path = NULL;
-    double gigabytes = 3.1;
-    bool wrong = argc < 4 || argc % 2;
-    for (int i = 2; i + 1 < argc; i += 2) {
-        const char *v = argv[i + 1];
-        if (!strcmp(argv[i], "--socket")) path = v;
-        else if (!strcmp(argv[i], "--games")) ngames = atoi(v);
-        else if (!strcmp(argv[i], "--tables")) gigabytes = atof(v);
-        else if (!strcmp(argv[i], "--threads")) threads = atoi(v);
-        else if (!strcmp(argv[i], "--seed")) which = atoi(v);
-        else wrong = true;
-    }
-    if (wrong || !path == !(ngames > 0) || threads < 1 || threads > 16) {
-        fprintf(stderr, "usage: bot NETWORK (--socket PATH | --games N) [--tables GB] [--threads N] [--seed N]\n");
+    const char *plan = NULL;
+    for (int i = 2; i + 1 < argc; i += 2)
+        if (!strcmp(argv[i], "--plan"))
+            plan = argv[i + 1];
+    net_path = argv[1];
+    if (argc < 4 || !options(argc - 2, argv + 2, true) || !!socket_path + (ngames > 0) + !!plan != 1) {
+        fprintf(stderr, "usage: bot NETWORK (--socket PATH | --games N | --plan FILE) [--tables GB] [--threads N] [--look N] [--seed N] [--start FILE] [--until N] [--keep-at N,... --pool P]\n");
         return 2;
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
+    trace = getenv("TRACE");
     build_rows();
     build_sets(STAGES, NSTAGES);
     tests = calloc(KEEP_TESTS + 1, sizeof *tests);
-    int found = read_net(argv[1]);
+    int found = read_net(net_path);
     if (found < 1) {
-        fprintf(stderr, found ? "%s is damaged\n" : "can't read %s\n", argv[1]);
+        fprintf(stderr, found ? "%s is damaged\n" : "can't read %s\n", net_path);
         return 1;
     }
     /* halved boards never need the tables for a 16384 and up: give their memory back */
@@ -316,5 +624,11 @@ int main(int argc, char **argv)
         build_tables(threads, true);
         printf("%.0f million boards in the tables, %.2f million without room\n", boards_kept / 1e6, no_room / 1e6);
     }
-    return path ? serve(path) : measure();
+    if (socket_path)
+        return serve(socket_path);
+    if (plan)
+        return follow(plan);
+    measure();
+    close_pools();
+    return 0;
 }

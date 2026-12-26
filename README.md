@@ -45,9 +45,9 @@ gcc -O3 -mcpu=native -fno-strict-aliasing -o play play.c -lpthread -lm
 - **Heat.** It pauses at 70 C (`--max-temp`) and carries on 8 degrees lower.
 - **Watching and controlling it.** The folder of `--status` also gets `history.json`, every test so far. An empty file named `pause` there makes it wait, with everything kept in memory, until the file is removed. One named `save` makes it save now.
 
-### Playing the original up to a 65536
+### Playing the original for a 65536, and on to 131072
 
-`official/play.ts` plays [Gabriele Cirulli's original 2048](https://github.com/gabrielecirulli/2048), its own files and unchanged, in Firefox. It goes on, game after game, until one of them has made a 65536.
+`official/play.ts` plays [Gabriele Cirulli's original 2048](https://github.com/gabrielecirulli/2048), its own files and unchanged, in Firefox. It goes on, game after game, until one of them has made a 131072, the largest tile the board can hold. A game that makes a 65536 on the way is kept at that point and played on.
 
 ```
 git clone https://github.com/gabrielecirulli/2048 GAME
@@ -58,10 +58,24 @@ native/bot DIR/best.net --games 300                                           # 
 ```
 
 - **Nothing about the game is different.** Every game starts from an empty board, every move is a key press that the page can't tell from a real one, and there is no undo. The game picks the new tiles itself. After each move the player reads the state that the game saves in the browser anyway.
-- **The proof.** A game that made it is kept with all its moves, the state the game saved, a picture and the browser's storage. `proof.ts` goes through it from the first tile to the last: every board has to be the one before it, after that key, plus exactly one new 2 or 4, and the score has to be the game's own.
-- **The player** (`native/bot.c`) looks one tile ahead with the network. From a 16384 on, the network gets to see the board with its largest tiles halved, down to the first gap: 32768 16384 2048 becomes 8192 4096 2048. Nothing about which tiles can be merged changes, and it has practised those boards far more often.
-- **Endgame tables** (`native/endgame.h`) take over once the five or six largest tiles are in place. They hold the exact chance of making the next one without moving those: 667 million boards in 3 GB, worked out in under 3 minutes at every start.
-- **Its own copy of the game** is only there to think ahead and to practise. The tests play the original's code and compare every move.
+- **The proof.** A game that made it is kept with its moves, the state the game saved and a picture, and at the end with the browser's storage. `proof.ts` goes through it from the first tile to the last: every board has to be the one before it, after that key, plus exactly one new 2 or 4, and the score has to be the game's own.
+- **The player** (`native/bot.c`) looks one tile ahead with the network. From a 16384 on, the network gets to see the board with its largest tiles halved, down to the first gap: 32768 16384 2048 becomes 8192 4096 2048. Nothing about which tiles can be merged changes, and it has practised those boards far more often. Looking two tiles ahead made no clear difference on the last stretch to 65536 (1.7% of 300 games against 1.6% of 2,000), at a twelfth of the speed.
+- **A 65536** can only merge with another one, so until then it is a wall: it stays where it is and the other 15 cells are played as usual.
+- **Endgame tables** (`native/endgame.h`) take over once the five or six largest tiles are in place, and for the very last step to 131072, seven. They hold the exact chance of making the next one without moving those: 679 million boards in 3 GB, worked out in under 4 minutes at every start.
+- **Its own copy of the game** is for thinking ahead and for measuring. The tests play the original's code and compare every move.
+
+**How far it gets** (its own copy, the network from round 90):
+
+| From | Next | Made it |
+|---|---|---|
+| an empty board | 32768 | 43% of 600 games |
+| an empty board | 65536 | 1 of 600 |
+| a 32768 in the corner | 65536 | 0.27% of 3,000 |
+| a 65536 in the corner | a 32768 beside it | 0.43% of 3,000 |
+| 65536 and 32768 | a 16384 beside them | 1.2% of 2,000 |
+| 65536 and 32768 | a 16384 and an 8192 | 1 of 2,000 |
+
+Every big tile that has to stay put takes a cell away from building the next, and a 131072 needs all 16 of them, with a 4 coming at the very end. Multiplied out, that is about one game in ten billion for this player. No game anywhere is known to have made one without undo.
 
 The site doesn't use any of this yet. An earlier plan for that is in `docs/superpowers/specs/2026-12-14-big-network-design.md`.
 

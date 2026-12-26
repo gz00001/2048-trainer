@@ -1,7 +1,8 @@
 /**
  * Plays the original 2048 (https://github.com/gabrielecirulli/2048, its own files, unchanged) in Firefox, game after
  * game, until one of them has made the goal tile. Every game starts from an empty board, every move is a key press that
- * the page can't tell from a real one, and there is no undo.
+ * the page can't tell from a real one, and there is no undo. A game that makes the milestone tile on the way is kept at
+ * that point, and played on.
  *
  *   node official/play.ts GAME --bot native/bot --net best.net --keep DIR
  *
@@ -10,7 +11,9 @@
  * --net       its network
  * --keep DIR  where a game that made it is kept: its moves, the state the game saved, a picture, and the browser's
  *             storage, to open it again. It is checked first (proof.ts).
- * --goal      the tile (default 65536)
+ * --goal      the tile (default 131072)
+ * --milestone a tile on the way (default 65536): the game is kept there too, with its moves so far, the state and a
+ *             picture, and when it ends, all its moves and its last state are added
  * --windows   how many to play at once (default 3)
  * --show      shows the first window instead of hiding it
  * --tables    GB for the player's endgame tables (default: what they need)
@@ -34,7 +37,7 @@ const { values: option, positionals: [game] } = parseArgs({
   allowPositionals: true,
   options: {
     bot: { type: "string" }, net: { type: "string" }, keep: { type: "string" }, tables: { type: "string" }, work: { type: "string" },
-    goal: { type: "string", default: "65536" }, windows: { type: "string", default: "3" }, port: { type: "string", default: "8048" },
+    goal: { type: "string", default: "131072" }, milestone: { type: "string", default: "65536" }, windows: { type: "string", default: "3" }, port: { type: "string", default: "8048" },
     show: { type: "boolean", default: false },
   },
 });
@@ -46,7 +49,7 @@ if (!existsSync(join(game, "index.html"))) {
   console.error(`there is no game in ${game}`);
   process.exit(1);
 }
-const goal = Number(option.goal), keep = option.keep;
+const goal = Number(option.goal), milestone = Number(option.milestone), keep = option.keep;
 const work = mkdtempSync(join(option.work ?? "/dev/shm", "2048-"));
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 const say = (text: string) => console.log(text);
@@ -88,7 +91,7 @@ const web = createServer((request, answer) => {
   });
 });
 
-/* A WebSocket, as far as it is needed here: a board of 16 hex digits comes in, one character goes back. */
+/* A WebSocket, as far as it is needed here: a board of 16 digits in base 32 comes in, one character goes back. */
 web.on("upgrade", (request, line) => {
   const moves = played[Number(request.url!.slice(1))], player = connect(socket);
   const accept = createHash("sha1").update(request.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
@@ -111,9 +114,7 @@ web.on("upgrade", (request, line) => {
       const board = got.subarray(6, 6 + length).map((byte, i) => byte ^ mask[i & 3]).toString();
       got = got.subarray(6 + length);
       moves.push(board);
-      const cells = Buffer.alloc(8);
-      cells.writeBigUInt64LE(BigInt(`0x${board}`));
-      player.write(cells);
+      player.write(Buffer.from(Array.from(board, (digit) => parseInt(digit, 32)).reverse()));
     }
   });
 });
@@ -123,9 +124,10 @@ const { port } = web.address() as AddressInfo;
 /* ---- one stretch of play ---- */
 
 /* Runs beside the page: it reads the state that the game itself saves after every move, asks the player, and presses
-   the key. It stops when the game is over, at the goal, and at "You win!", where a click is needed to keep going. */
+   the key. It stops when the game is over, at the goal, at the milestone if it is still to come (0 if not), and at
+   "You win!", where a click is needed to keep going. */
 const PLAY = `
-const [port, id, goal, kept, done] = arguments, page = window, store = page.localStorage;
+const [port, id, goal, milestone, kept, done] = arguments, page = window, store = page.localStorage;
 const input = Cc["@mozilla.org/text-input-processor;1"].createInstance(Ci.nsITextInputProcessor);
 if (!input.beginInputTransactionForTests(page)) throw new Error("can't press keys");
 const keys = [["ArrowUp", 38], ["ArrowRight", 39], ["ArrowDown", 40], ["ArrowLeft", 37]]
@@ -147,7 +149,8 @@ const next = () => {
   for (let i = 15; i >= 0; i--) {
     const tile = state.grid.cells[i % 4][i >> 2];
     if (tile && tile.value >= goal) return end("goal");
-    board += (tile ? Math.log2(tile.value) : 0).toString(16);
+    if (tile && milestone && tile.value >= milestone) return end("milestone");
+    board += (tile ? Math.log2(tile.value) : 0).toString(32);
   }
   same = board === before ? same + 1 : 0;
   if (same > 20) return end("the keys do nothing");
@@ -183,8 +186,9 @@ function report(id: number, state: string) {
   say(`window ${id + 1}: over, largest tile ${largest}, a total of ${total}, ${score} points, ${played[id].length} moves | ${games} games, ${Math.round((moves / (Date.now() - began)) * 1000)} moves a second, ${often || "no 8192 yet"}`);
 }
 
-async function keepGame(firefox: Firefox, id: number, state: string) {
-  const name = `${goal}-${new Date().toISOString().slice(0, 19).replaceAll(":", "")}`, dir = join(keep, `${name}-window-${id + 1}`);
+/** Keeps a game that has made `tile`: at the goal it ends there, at the milestone it is played on. */
+async function keepGame(firefox: Firefox, id: number, state: string, tile: number): Promise<string> {
+  const name = `${tile}-${new Date().toISOString().slice(0, 19).replaceAll(":", "")}`, dir = join(keep, `${name}-window-${id + 1}`);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "state.json"), state);
   writeFileSync(join(dir, "moves.txt"), played[id].join("\n") + "\n");
@@ -192,12 +196,15 @@ async function keepGame(firefox: Firefox, id: number, state: string) {
   await firefox.call("WebDriver:SetWindowRect", { width: 700, height: 1000 }); // the score and the whole board
   await firefox.run("scrollTo(0, 0); setTimeout(arguments[0], 3000)"); // until it is drawn
   writeFileSync(join(dir, "screen.png"), await firefox.screenshot());
-  await firefox.quit();
-  cpSync(join(firefox.profile, "storage", "default"), join(dir, "storage"), { recursive: true });
+  if (tile === goal) {
+    await firefox.quit();
+    cpSync(join(firefox.profile, "storage", "default"), join(dir, "storage"), { recursive: true });
+  }
   try {
     if (!onlyKeys) throw new Error("not all key presses were real ones");
     const proof = check(dir);
-    say(`window ${id + 1}: ${goal} REACHED in ${proof.moves} moves, ${proof.score} points. Checked, and kept in ${dir}`);
+    say(`window ${id + 1}: ${tile} REACHED in ${proof.moves} moves, ${proof.score} points. Checked, and kept in ${dir}${tile === goal ? "" : ". Playing on."}`);
+    return dir;
   } catch (error) {
     renameSync(dir, `${dir}-not-right`);
     throw error;
@@ -214,14 +221,21 @@ async function play(id: number): Promise<void> {
       await firefox.open(`http://127.0.0.1:${port}/`);
       await firefox.run("document.addEventListener('keydown', (key) => { if (!key.isTrusted) window.notARealKey = true; }); arguments[0]()");
       played[id].length = 0;
+      let passed = ""; // where this game was kept at the milestone
       for (let kept = false; ; ) {
-        const stretch = await firefox.runAsBrowser(PLAY, port, id, goal, kept);
+        const stretch = await firefox.runAsBrowser(PLAY, port, id, goal, passed ? 0 : milestone, kept);
         moves += stretch.moves;
         kept = stretch.why === "won";
         if (stretch.why === "won") await firefox.click(".keep-playing-button");
-        else if (stretch.why === "goal") return await keepGame(firefox, id, stretch.last);
+        else if (stretch.why === "goal") return void (await keepGame(firefox, id, stretch.last, goal));
+        else if (stretch.why === "milestone") passed = await keepGame(firefox, id, stretch.last, milestone);
         else if (stretch.why === "over") {
           report(id, stretch.last);
+          if (passed) { // what became of it
+            writeFileSync(join(passed, "all-moves.txt"), played[id].join("\n") + "\n");
+            writeFileSync(join(passed, "last-state.json"), stretch.last);
+            passed = "";
+          }
           played[id].length = 0;
           await firefox.click(".retry-button");
         } else throw new Error(stretch.why);
@@ -235,6 +249,6 @@ async function play(id: number): Promise<void> {
   }
 }
 
-say(`playing in ${played.length} windows until one makes a ${goal}`);
+say(`playing in ${played.length} windows until one makes a ${goal}, keeping every ${milestone} on the way`);
 await Promise.race(played.map((_, id) => play(id)));
 end(0);

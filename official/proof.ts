@@ -1,5 +1,5 @@
 /**
- * Checks a kept game (see play.ts) from its first tile to its last:
+ * Checks a kept game (see play.ts) from its first tile to its last, or up to where it was kept:
  *   node official/proof.ts DIR
  * It began with two new tiles, every key moved something, every board is the one before it after that key plus exactly
  * one new 2 or 4, and the end is what the game itself saved: the same tiles and the same score. The rules are written
@@ -9,8 +9,9 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-/** 16 hex digits, one for each cell from the bottom right to the top left: 0 is empty, 1 a 2, 2 a 4, f a 32768. */
-const tiles = (text: string) => Array.from(text, (digit) => (digit === "0" ? 0 : 2 ** parseInt(digit, 16))).reverse();
+/** 16 digits in base 32, one for each cell from the bottom right to the top left: 0 is empty, 1 a 2, 2 a 4, f a 32768,
+ *  g a 65536 and h a 131072. */
+export const tiles = (text: string) => Array.from(text, (digit) => (digit === "0" ? 0 : 2 ** parseInt(digit, 32))).reverse();
 
 /** The four cells of a row or column, from the side that the tiles move to. */
 const LANE: Record<string, (lane: number, i: number) => number> = {
@@ -20,7 +21,7 @@ const LANE: Record<string, (lane: number, i: number) => number> = {
   r: (lane, i) => 4 * lane + 3 - i,
 };
 
-function press(board: number[], key: string): { after: number[]; points: number } {
+export function press(board: number[], key: string): { after: number[]; points: number } {
   const after = Array<number>(16).fill(0);
   let points = 0;
   for (let lane = 0; lane < 4; lane++) {
@@ -49,7 +50,7 @@ export function check(dir: string): Proof {
   const end = Array<number>(16).fill(0);
   for (const tile of saved.grid.cells.flat()) if (tile) end[4 * tile.position.y + tile.position.x] = tile.value;
 
-  const wrong = lines.findIndex((line) => !/^[0-9a-f]{16} [urdl]$/.test(line));
+  const wrong = lines.findIndex((line) => !/^[0-9a-v]{16} [urdl]$/.test(line));
   if (wrong >= 0) throw new Error(`move ${wrong + 1} is not a board and a key`);
   const boards = [...lines.map((line) => tiles(line.slice(0, 16))), end];
   const first = boards[0].filter(Boolean);

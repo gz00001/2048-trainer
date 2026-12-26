@@ -237,7 +237,7 @@ static void check_learning(void)
 static float *slow_known[SHAPES];
 static float slow_chance(u64 b, int T, int shape)
 {
-    const int in_place = shape == SIX ? 6 : 5;
+    const int in_place = IN_PLACE(shape);
     int i = 0;
     for (int k = in_place; k < 16; k++)
         i = i * T + at(b, k);
@@ -267,7 +267,7 @@ static float slow_chance(u64 b, int T, int shape)
                 float v = 0;
                 if (!made)
                     v = slow_chance(after, T, shape);
-                else if (shape == SIX)
+                else if (shape != FIVE)
                     v = 1;
                 else if (made == 1 && at(after, 5) == T) /* the first of two; six are in place now */
                     v = slow_chance((after & ~FIXED[SIX]) | STAND_IN[SIX], T, SIX);
@@ -284,10 +284,11 @@ static float slow_chance(u64 b, int T, int shape)
  * Returns how many are there. */
 static int compare_tables(int shape, int T, int *likely)
 {
-    u64 rng = 1, all = pow8[T] * T * T * (shape == FIVE ? T : 1);
+    u64 rng = 1, all = pow8[T] * (shape == FIVE ? T * T * T : shape == SIX ? T * T : T);
     int there = 0;
     slow_known[FIVE] = calloc(pow8[T] * T * T * T, sizeof(float));
     slow_known[SIX] = calloc(pow8[T] * T * T, sizeof(float));
+    slow_known[SEVEN] = calloc(pow8[T] * T, sizeof(float));
     if (T >= lowest[FIVE] && T <= highest[FIVE]) /* also leads to boards with six in place */
         slow_chance(STAND_IN[FIVE], T, FIVE);
     slow_chance(STAND_IN[shape], T, shape);
@@ -320,6 +321,7 @@ static int compare_tables(int shape, int T, int *likely)
     }
     free(slow_known[FIVE]);
     free(slow_known[SIX]);
+    free(slow_known[SEVEN]);
     return there;
 }
 static int compare_all(int *likely)
@@ -332,7 +334,7 @@ static int compare_all(int *likely)
 }
 static void check_tables(void)
 {
-    lowest[FIVE] = highest[FIVE] = lowest[SIX] = 4, highest[SIX] = 5;
+    lowest[FIVE] = highest[FIVE] = lowest[SIX] = 4, highest[SIX] = lowest[SEVEN] = highest[SEVEN] = 5;
     OK(make_room(0.03), "no room for the small tables");
     build_tables(4, false);
     OK(!no_room, "%lld boards didn't fit", (long long)no_room);
@@ -357,7 +359,7 @@ static void check_tables(void)
     there = compare_all(&likely);
     OK(there == boards_kept, "loses %lld boards in the next bucket", boards_kept - there);
     munmap(buckets, nbuckets * sizeof *buckets);
-    lowest[FIVE] = 8, highest[FIVE] = 9, lowest[SIX] = 7, highest[SIX] = 10;
+    lowest[FIVE] = 8, highest[FIVE] = 9, lowest[SIX] = 7, highest[SIX] = lowest[SEVEN] = highest[SEVEN] = 10;
     OK(!make_room(0.01), "takes too little room for telling boards apart");
 
     for (int n = 0; n < 100000; n++) {

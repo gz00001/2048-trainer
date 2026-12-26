@@ -8,7 +8,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
-import { check } from "../official/proof.ts";
+import { check, press, tiles } from "../official/proof.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const original = process.env.ORIGINAL_2048 ?? join(homedir(), "trainer-2048", "official");
@@ -43,6 +43,11 @@ test("a kept game is checked from the first tile to the last", () => {
   wrong(/began with 4, 2, 2/, ["0000000000000112 l", "0000000000010002 r"], end);
   wrong(/began with 8, 2/, ["0000000000000013 l", "0000000000010002 r"], end);
   wrong(/move 2 is not a board/, ["0000000000000011 l", "0000000000010002"], end);
+
+  // the tiles beyond 32768
+  assert.deepEqual(tiles("hg00000000000000").slice(14), [65536, 131072]);
+  assert.deepEqual(press(tiles("00000000000000ff"), "l"), { after: [65536, ...Array(15).fill(0)], points: 65536 });
+  assert.equal(press(tiles("0000000000000gg0"), "r").points, 131072);
 });
 
 test("the fast copy of the game behaves like the original", { skip: can ? false : "needs 64-bit Arm Linux, gcc and the original" }, () => {
@@ -99,16 +104,22 @@ test("plays the original in Firefox until the goal, and keeps the game", { skip:
   const net = join(work, "data", "best.net"), trainer = spawn(build("train"), ["--dir", join(work, "data"), "--status", join(work, "status.json"), "--threads", "2", "--round", "0.5", "--test-games", "40", "--max-temp", "200"], { stdio: "ignore" });
   await new Promise((done) => (trainer.on("exit", done), setTimeout(() => trainer.kill("SIGTERM"), 12_000)));
   const bot = build("bot"), kept = join(work, "games"), files = () => execFileSync("git", ["-C", original, "status", "--short"], { encoding: "utf8" });
-  const player = spawn(process.execPath, [join(root, "official", "play.ts"), original, "--bot", bot, "--net", net, "--tables", "0", "--keep", kept, "--goal", "4096", "--windows", "1", "--port", "0", "--work", work]);
+  const player = spawn(process.execPath, [join(root, "official", "play.ts"), original, "--bot", bot, "--net", net, "--tables", "0", "--keep", kept, "--milestone", "2048", "--goal", "4096", "--windows", "1", "--port", "0", "--work", work]);
   let said = "";
   for (const from of [player.stdout, player.stderr]) from.on("data", (text) => (said += text));
   const late = setTimeout(() => player.kill("SIGTERM"), 100_000);
   const code = await new Promise((done) => player.on("exit", done));
   clearTimeout(late);
   assert.equal(code, 0, said);
+  assert.match(said, /2048 REACHED[^\n]*Playing on/);
   assert.match(said, /4096 REACHED/);
-  assert.equal(readdirSync(kept).length, 1);
-  const dir = join(kept, readdirSync(kept)[0]), proof = check(dir);
+  // kept at 2048 and played on in the same window; an earlier game may have made a 2048 and then lost
+  const dirs = readdirSync(kept).sort(), at2048 = dirs.filter((name) => name.startsWith("2048-")), at4096 = dirs.filter((name) => name.startsWith("4096-"));
+  assert.ok(at2048.length >= 1 && at4096.length === 1, dirs.join(", "));
+  const early = check(join(kept, at2048.at(-1)!));
+  assert.equal(early.largest, 2048);
+  const dir = join(kept, at4096[0]), proof = check(dir);
+  assert.ok(proof.moves > early.moves);
   assert.ok(proof.largest === 4096 && proof.moves > 1000 && Math.abs(proof.fours - 0.1) < 0.04, JSON.stringify(proof));
   assert.ok(statSync(join(dir, "screen.png")).size > 5000);
   assert.ok(readdirSync(join(dir, "storage")).some((name) => name.startsWith("http+++127.0.0.1")), "the browser's storage is kept");
