@@ -11,7 +11,7 @@ import vm from "node:vm";
 import { move as moveInCore } from "../src/core/board.ts";
 import { Table } from "../space/endgame.ts";
 import { PIECES } from "../space/network.ts";
-import { Player, largest, move } from "../space/player.ts";
+import { Player, WAIT, largest, move } from "../space/player.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const original = process.env.ORIGINAL_2048 ?? join(homedir(), "trainer-2048", "official");
@@ -101,7 +101,8 @@ test("the player makes the move that the tables like best, in every turn of the 
   player.tables.push(table);
   // 128 and 128 side by side at the end: right or left makes a 256, though it takes the six out of place for a moment
   const board = [13, 12, 11, 10, 9, 8, 7, 7, 1, 2, 1, 2, 2, 1, 2, 1];
-  const after = new Uint8Array(16);
+  const after = new Uint8Array(16), waiting = new Player();
+  read(waiting, nothing());
   for (let turn = 0; turn < 8; turn++) {
     const b = new Uint8Array(16);
     for (let k = 0; k < 16; k++) {
@@ -114,7 +115,16 @@ test("the player makes the move that the tables like best, in every turn of the 
     assert.ok(player.byTable, `turn ${turn}`);
     move(b, d, after);
     assert.equal(after.filter((tile) => tile === 8).length, 2, `turn ${turn}: ${d}`);
+
+    // without the table the network plays. While the table is being worked out, the player waits for it, but for no other
+    waiting.awaited = [8, 9];
+    assert.deepEqual([waiting.choose(b), waiting.needed], [WAIT, 8]);
+    waiting.awaited = [9];
+    assert.ok(waiting.choose(b) >= 0 && !waiting.byTable);
   }
+  waiting.awaited = [8, 9];
+  assert.ok(waiting.choose(Uint8Array.from([13, 12, 11, 10, 9, 8, 6, 5, 1, 2, 1, 2, 0, 0, 0, 0].reverse())) === WAIT);
+  assert.ok(waiting.choose(Uint8Array.from([13, 1, 12, 2, 11, 5, 10, 6, 1, 9, 1, 8, 0, 0, 0, 0])) >= 0); // not in place
 });
 
 /** gives a player the network that pack.ts put in a folder */
@@ -136,17 +146,23 @@ function nothing(): string {
 }
 
 /** The page's own scripts with only as much of a browser around them as they use. `frame` draws one picture. */
-function open(page: string, download: (file: string) => Response) {
+function open(page: string, download: (file: string) => Response, { fine = true, memory = 8 as number | undefined, note = null as string | null } = {}) {
   const element = () => ({ style: {}, classList: { add() {}, remove() {}, toggle() {} }, on: {} as Record<string, () => void>, addEventListener(name: string, f: () => void) { this.on[name] = f; }, textContent: "", value: "2", max: 0 });
   const parts: Record<string, ReturnType<typeof element>> = {}, asked: string[] = [], quiet: string[] = [], workers: string[] = [];
+  const makers: Record<number, Worker> = {}, stored: Record<string, string> = note === null ? {} : { "bot-tables": note };
   let now = 0, frames: ((now: number) => void)[] = [];
-  /** the bot's worker, with the real script. The one for the tables has nothing to say here. */
+  /** the bot's worker, with the real script. For one that makes a table, the test says what it does. */
   class Worker {
     onmessage: (event: { data: unknown }) => void = () => {};
+    onerror: () => void = () => {};
+    terminate() {}
     inside: Record<string, any> = {};
     constructor(script: string) {
       workers.push(script);
-      if (script === "bot/tables.js") return;
+      if (script === "bot/tables.js") {
+        this.inside = { onmessage: ({ data }: { data: number }) => (makers[data] = this) };
+        return;
+      }
       const pass = (data: unknown) => setImmediate(() => this.onmessage({ data: structuredClone(data) }));
       this.inside = { console: { error: (e: unknown) => quiet.push(String(e)) }, URL, Response, Blob, DecompressionStream, setTimeout, location: { href: `http://page/${script}` }, postMessage: pass, fetch: async (url: URL) => (asked.push(url.pathname), download(join(page, url.pathname))) };
       this.inside.self = this.inside;
@@ -154,7 +170,7 @@ function open(page: string, download: (file: string) => Response) {
     }
     postMessage(data: unknown) { setImmediate(() => this.inside.onmessage({ data: structuredClone(data) })); }
   }
-  const context: Record<string, any> = { console, Worker, navigator: { deviceMemory: 8 }, matchMedia: () => ({ matches: true }), document: { getElementById: (id: string) => (parts[id] ??= element()), body: element() }, performance: { now: () => now } };
+  const context: Record<string, any> = { console, Worker, navigator: { deviceMemory: memory }, matchMedia: () => ({ matches: fine }), addEventListener() {}, sessionStorage: { setItem: (name: string, text: string) => (stored[name] = text), getItem: (name: string) => stored[name] ?? null }, document: { getElementById: (id: string) => (parts[id] ??= element()), body: element() }, performance: { now: () => now } };
   context.window = context;
   context.requestAnimationFrame = (f: (now: number) => void) => frames.push(f);
   vm.createContext(context);
@@ -164,7 +180,7 @@ function open(page: string, download: (file: string) => Response) {
   for (const file of ["js/grid.js", "js/tile.js", "js/game_manager.js", "bot/bot.js"]) vm.runInContext(readFileSync(join(page, file), "utf8"), context);
   const game = vm.runInContext("new GameManager(4, Input, Screen, Store)", context);
   return {
-    game, parts, asked, quiet, workers,
+    game, context, parts, asked, quiet, workers, makers, stored,
     moves: () => context.bot.moves() as number,
     board: () => context.bot.board() as string,
     frame() { now += 1000 / 60; const due = frames; frames = []; for (const f of due) f(now); },
@@ -211,7 +227,9 @@ test("the bot plays the original on the web page, and the visitor can take over"
   assert.equal(visitor.game.keepPlaying, true);
   await until("playing on", () => visitor.moves() % 10 === 0);
   assert.equal(visitor.game.actuator.wins, 0);
-  assert.deepEqual(visitor.workers, ["bot/worker.js", "bot/tables.js"]);
+  assert.deepEqual(visitor.workers, ["bot/worker.js", "bot/tables.js", "bot/tables.js"]);
+  assert.deepEqual(Object.keys(visitor.makers), ["8", "9"]);
+  assert.equal(visitor.stored["bot-tables"], "making");
   assert.deepEqual(visitor.asked.slice(0, 4), ["/bot/network-0-0.bin", "/bot/network-0-1.bin", "/bot/network-0-0.bin", "/bot/network-0-1.bin"]);
 
   // the visitor takes over, and hands the game back
@@ -224,6 +242,47 @@ test("the bot plays the original on the web page, and the visitor can take over"
   assert.match(line(), /your turn/);
   visitor.parts["bot-button"]!.on.click!();
   await until("carrying on", () => visitor.moves() >= moves + 200);
+
+  // the last 512 before a 32768: the bot waits for that table and says how far it is, and the visitor can still play
+  const put = (tiles: number[]) => tiles.forEach((tile, k) => {
+    const at = { x: k & 3, y: k >> 2 };
+    visitor.game.grid.cells[at.x][at.y] = tile ? vm.runInContext(`new Tile({ x: ${at.x}, y: ${at.y} }, ${2 ** tile})`, visitor.context) : null;
+  });
+  const nearly = [14, 13, 12, 11, 10, 9, 8, 7, 1, 2, 0, 0, 0, 0, 0, 0];
+  await until("a new game", () => !visitor.game.over);
+  visitor.makers[9]!.onmessage({ data: { share: 0.43 } });
+  put(nearly);
+  await until("waiting", () => /working out its endgame first: 43%/.test(line()));
+  const stopped = visitor.moves();
+  for (let n = 0; n < 100; n++) { visitor.frame(); await new Promise((done) => setImmediate(done)); }
+  assert.equal(visitor.moves(), stopped);
+  visitor.game.inputManager.emit("move", 2);
+  assert.match(line(), /your turn/);
+  visitor.parts["bot-button"]!.on.click!();
+  put(nearly);
+  await until("waiting again", () => /endgame first: 43%/.test(line()));
+  const table = new Table(9, new Uint32Array(9000));
+  visitor.makers[9]!.onmessage({ data: { T: 9, places: table.places } });
+  await until("playing on with the table", () => visitor.moves() > stopped + 5);
+  assert.doesNotMatch(line(), /first/);
+  // there was no room for the other one: the bot plays without it
+  await until("a new game", () => !visitor.game.over);
+  put(nearly.map((tile) => tile && Math.max(tile - 1, 1)));
+  await until("waiting for the other", () => /endgame first: 0%/.test(line()));
+  const before = visitor.moves();
+  visitor.makers[8]!.onerror();
+  await until("playing on without", () => visitor.moves() > before + 5);
+  assert.equal(visitor.stored["bot-tables"], "");
+  assert.doesNotMatch(line(), /endgame/);
+
+  // a phone makes only the more important one, and none if the page didn't survive it the last time
+  for (const [kind, tables] of [[{ fine: false, memory: undefined }, ["9"]], [{ fine: false, memory: 2 }, []], [{ memory: 4 }, ["9"]], [{ note: "making" }, []]] as const) {
+    const other = open(page, (file) => new Response(readFileSync(file)), kind);
+    other.game.grid.eachCell((_x: number, _y: number, tile: { value: number } | null) => { if (tile) tile.value = 2048; });
+    for (const end = Date.now() + 30_000; other.moves() < 3 && Date.now() < end; await new Promise((done) => setImmediate(done))) other.frame();
+    assert.ok(other.moves() >= 3);
+    assert.deepEqual(Object.keys(other.makers), tables, JSON.stringify(kind));
+  }
 });
 
 const native = process.arch === "arm64" && process.platform === "linux" && spawnSync("gcc", ["--version"]).status === 0;

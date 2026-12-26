@@ -13,9 +13,9 @@
  * A board is two whole numbers with 4 bits for each cell: the upper two rows and the lower two, the top left one lowest.
  */
 
-/** Which T there are tables for: 256 is the last step to a 16384, and 512 the one to a 32768. */
-export const MAKING = [8, 9];
-/** room for the boards of each: 34 and 69 million, and some to spare, or finding one takes too long */
+/** How many boards a table has, for each T: 256 is the last step to a 16384, and 512 the one to a 32768. */
+const BOARDS: Record<number, number> = { 8: 34e6, 9: 69e6 };
+/** room for them, and some to spare, or finding one takes too long */
 const ROOM: Record<number, number> = { 8: 41e6, 9: 82e6 };
 const OVER = 8192; // at the end, for boards that have to go further than the last place
 
@@ -85,6 +85,8 @@ export class Table {
   /** 21 bits to tell boards apart and 11 for the chance. A board's place follows from the rest of its number. */
   readonly places: Uint32Array;
   boards = 0;
+  /** hears now and then how much of the table is there, from 0 to 1 */
+  progress = (_share: number): void => {};
   private readonly scale: number;
   private readonly pairs: Int32Array; // cells as one number: two of them, and four
   private readonly fours: Int32Array;
@@ -123,7 +125,7 @@ export class Table {
     let i = Math.floor((n >>> 0) * this.scale);
     while (places[i] !== 0) if (++i >= places.length - 1) throw new Error("no room in the table");
     places[i] = (n << 11) | encoded(chance);
-    this.boards++;
+    if (++this.boards % 500_000 === 0) this.progress(Math.min(this.boards / BOARDS[this.T]!, 1));
   }
   /** is there a T outside the six? */
   private made(high: number, low: number): boolean {

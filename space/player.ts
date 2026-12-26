@@ -11,6 +11,8 @@ import { Network, turned } from "./network.ts";
 const HALVE_FROM = 14; // a 16384
 const FOLLOW = 0.1; // the least chance at which the tables' move is worth making
 const WON = 1e9; // a second 65536 beside the first
+/** instead of a move: this board needs a table that is still being worked out */
+export const WAIT = -2;
 
 /** the cells of every row and column, in the order in which their tiles arrive, for each move */
 const LANES = new Uint8Array(64);
@@ -75,6 +77,10 @@ const boards = (n: number) => Array.from({ length: n }, () => new Uint8Array(16)
 export class Player {
   readonly network = new Network();
   readonly tables: Table[] = [];
+  /** the T of each table that is still being worked out: where one is needed, the bot waits for it */
+  awaited: number[] = [];
+  /** the one that the last board needed */
+  needed = 0;
   /** did the last move come from a table? */
   byTable = false;
 
@@ -92,7 +98,7 @@ export class Player {
     return top < 12 ? 1 : top < 13 ? 2 : 3;
   }
 
-  /** The move for a board, or -1 if there is none. */
+  /** The move for a board, -1 if there is none, or WAIT. */
   choose(b: Uint8Array): number {
     const { after, points } = this;
     let wall = -1, walls = 0, some = false;
@@ -107,6 +113,7 @@ export class Player {
       return best;
     }
     const known = this.tableMove(b, wall);
+    if (known === WAIT) return WAIT;
     if (known >= 0) {
       this.byTable = true;
       return known;
@@ -179,7 +186,7 @@ export class Player {
         big |= 1 << v;
       }
     const T = v + 1, table = n === 6 ? this.tables.find((table) => table.T === T) : undefined;
-    if (!table) return -1;
+    if (!table && !(n === 6 && this.awaited.includes(T))) return -1;
     let best = -1, chance = 0;
     for (let turn = 0; turn < 8; turn++) {
       const now = inPlace(b, turn, T, big);
@@ -187,7 +194,11 @@ export class Player {
         if (!this.allowed(d, wall)) continue;
         const a = this.after[d]!;
         let c = 0;
-        if (inPlace(a, turn, T, big)) c = table.chance(packed(a, turn, 0), packed(a, turn, 8));
+        if (!table) {
+          if (!now && !inPlace(a, turn, T, big)) continue;
+          this.needed = T;
+          return WAIT;
+        } else if (inPlace(a, turn, T, big)) c = table.chance(packed(a, turn, 0), packed(a, turn, 8));
         else if (now) {
           // the large tiles become stand-ins before the move, so that another T made by it isn't taken for one of the six
           const standIns = b.slice(), shifted = new Uint8Array(16);
