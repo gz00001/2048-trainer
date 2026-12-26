@@ -1,0 +1,43 @@
+/* the bar under the game, in the game's own colours */
+.bot-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 20px;
+  margin-top: 20px;
+  font-size: 16px;
+}
+.bot-bar button {
+  min-width: 150px;
+  height: 40px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: 3px;
+  background: #8f7a66;
+  color: #f9f6f2;
+  font: inherit;
+  font-weight: bold;
+  cursor: pointer;
+}
+.bot-bar button:hover { background: #7f6a56; }
+.bot-bar button:focus-visible, .bot-bar input:focus-visible { outline: 3px solid #edc22e; outline-offset: 2px; }
+.bot-bar label { display: flex; flex: 1 1 220px; align-items: center; gap: 10px; }
+.bot-bar input { flex: 1; min-width: 80px; height: 40px; margin: 0; accent-color: #8f7a66; }
+.bot-bar output { flex: none; width: 150px; font-variant-numeric: tabular-nums; }
+.bot-line { min-height: 1.65em; margin: 10px 0 0; }
+.above-game .game-intro { max-width: 340px; }
+.bot-table { border-collapse: collapse; margin: 14px 0; }
+.bot-table th, .bot-table td { padding: 4px 24px 4px 0; text-align: left; font-variant-numeric: tabular-nums; }
+
+.bot-fast .tile, .bot-fast .tile .tile-inner { transition: none; animation: none; }
+.bot-fast .score-addition { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .tile, .tile .tile-inner { transition: none !important; animation: none !important; }
+}
+@media screen and (max-width: 520px) {
+  .above-game .game-intro { max-width: 170px; font-size: 15px; }
+  /* the slider gets a line of its own */
+  .bot-bar label { flex: 1 1 100%; flex-wrap: wrap; gap: 0 10px; }
+  .bot-bar input { flex: 1 1 100%; order: 1; }
+  .bot-bar output { width: auto; }
+}

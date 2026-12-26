@@ -63,7 +63,8 @@ native/bot DIR/best.net --games 300                                           # 
 - **The video.** `video.ts` turns a kept game into a video in 4K (3840 x 2160) with 60 pictures a second. It shows every move, 10 a second, with the tiles sliding to where they go (`--speed` changes that). The game itself was played 300 moves a second and more, far too fast to see. A 65536 takes about 50 minutes to watch, a 131072 about 1 hour 40. It isn't filmed during the game, because the windows are hidden and hardly drawn. Afterwards the original's own page draws every tile, every digit and the empty board once, and the pictures are put together from those. Five boards of every game are compared with what the page draws itself, and there is no video if one is off. A 131072 takes a Pi 5 about a day beside the trainers, 0.8 GB of memory and about 1 GB of disk. New and merged tiles are simply there, without the little pop of the original, and the digits of the scores are all equally wide, so that they stand still.
 - **The player** (`native/bot.c`) looks one tile ahead with the network. From a 16384 on, the network gets to see the board with its largest tiles halved, down to the first gap: 32768 16384 2048 becomes 8192 4096 2048. Nothing about which tiles can be merged changes, and it has practised those boards far more often. Looking two tiles ahead made no clear difference on the last stretch to 65536 (1.7% of 300 games against 1.6% of 2,000), at a twelfth of the speed.
 - **A 65536** can only merge with another one, so until then it is a wall: it stays where it is and the other 15 cells are played as usual.
-- **Endgame tables** (`native/endgame.h`) take over once the five or six largest tiles are in place, and for the very last step to 131072, seven. They hold the exact chance of making the next one without moving those: 679 million boards in 3 GB, worked out in under 4 minutes at every start.
+- **Endgame tables** (`native/endgame.h`) take over once the five or six largest tiles are in place, and for the very last step to 131072, seven. They hold the exact chance of making the next one: 789 million boards in 3.6 GB. A move may shift a large tile if the next one puts it back, which is often the only way out: with it, 512 comes off in 70% of games with six in place instead of 41%. They take about a quarter of an hour to work out, and `--keep-tables FILE` keeps them. They matter more than anything else here: with 1,000 points to go to a 32768, the network alone makes it in 7.5% of 1,500 games, and with them it is 56.5%.
+- **A network for the road** (`native/chain.c`, new and still learning) is trained for one thing only: how likely is it to get from this board to the next big tile? The general network learns to score points, and the tables are only any use if the big tiles are lined up for them. Train one with `./chain NET --goal 15 --starts BOARDS --from 1 --minutes 240 --teacher best.net` and play with it with `--road NET`.
 - **Its own copy of the game** is for thinking ahead and for measuring. The tests play the original's code and compare every move.
 
 **How far it gets** (its own copy, the network from round 90):
@@ -79,7 +80,17 @@ native/bot DIR/best.net --games 300                                           # 
 
 Every big tile that has to stay put takes a cell away from building the next, and a 131072 needs all 16 of them, with a 4 coming at the very end. Multiplied out, that is about one game in ten billion for this player. No game anywhere is known to have made one without undo.
 
-The site doesn't use any of this yet. An earlier plan for that is in `docs/superpowers/specs/2026-12-14-big-network-design.md`.
+### On a web page
+
+`space/` puts the bot on a web page, as a Docker image for a Hugging Face Space. The original game runs in the visitor's browser with its own scripts and styles, the bot sends the moves, and the visitor can take over at any time. `server.mjs` serves the page and answers with up to 500 moves at once, so the speed doesn't depend on the connection.
+
+```
+gcc -O3 -march=native -fno-strict-aliasing -o native/bot native/bot.c -lpthread -lm   # any 64-bit computer with Linux
+node space/make-page.mjs GAME PAGE                                                     # the original with the bot added
+node space/server.mjs --page PAGE --bot native/bot --net DIR/best.net                  # http://localhost:7860
+```
+
+The site at the top doesn't use any of this yet. An earlier plan for that is in `docs/superpowers/specs/2026-12-14-big-network-design.md`.
 
 ## Desktop viewer
 

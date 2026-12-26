@@ -212,7 +212,7 @@ static void check_learning(void)
                 e[i] += err;
                 a[i] += fabs(err);
             }
-            float before = value(ix, &fresh), got = learn_board(ix, err, 0.5f, &rnd);
+            float before = value(ix, &fresh), got = learn_board(cells, ix, err, 0.5f, &rnd);
             OK(fabs(value(ix, &fresh) - before - got) < 0.1, "says it moved %f, moved %f", got, value(ix, &fresh) - before);
         }
         for (int i = 0; i < LOOKUPS; i++) {
@@ -232,9 +232,59 @@ static void check_learning(void)
     OK(fabs(sum / sum_want - 1) < 0.01, "the value reaches %f, not %f", sum, sum_want);
 }
 
-/* The endgame tables against the same chances worked out the slow way: for making 16 and 32, where that is quick, and
+/* The endgame tables against the same chances worked out the slow way: for making 8 and 16, where that is quick, and
  * for every board that can come up. */
 static float *slow_known[SHAPES];
+static float slow_chance(u64 b, int T, int shape);
+
+/* after a move that left every large tile where it belongs */
+static float slow_home(u64 b, int T, int shape)
+{
+    int made = 0;
+    for (int c = IN_PLACE(shape); c < 16; c++)
+        made += at(b, c) >= T;
+    if (!made)
+        return slow_chance(b, T, shape);
+    if (shape != FIVE)
+        return 1;
+    /* the first of two; six are in place now */
+    return made == 1 && at(b, 5) == T ? slow_chance((b & ~FIXED[SIX]) | STAND_IN[SIX], T, SIX) : 0;
+}
+/* the best move from a full board. If `away`, large tiles are out of place, and only a move that puts all back counts. */
+static float slow_best(u64 full, int T, int shape, bool away)
+{
+    float best = 0;
+    for (int d = 0; d < 4; d++) {
+        int score, empty = 0;
+        u64 after = slow_move(full, d, &score);
+        bool home = true;
+        double sum = 0;
+        if (after == full)
+            continue;
+        for (int c = 0; c < IN_PLACE(shape); c++)
+            home &= at(after, c) == at(STAND_IN[shape], c);
+        if (!home) { /* or as in a mirror, in any order */
+            u64 m = 0;
+            home = true;
+            for (int c = 0; c < 16; c++)
+                m |= (u64)at(after, c ^ 3) << 4 * c;
+            for (int c = 0; c < IN_PLACE(shape); c++)
+                home &= at(m, c) >= (shape == FIVE ? 11 : 10);
+            if (home)
+                after = (m & ~FIXED[shape]) | STAND_IN[shape];
+        }
+        if (home)
+            sum = slow_home(after, T, shape), empty = 1;
+        else if (!away)
+            for (int k = 0; k < 16; k++)
+                if (!at(after, k)) {
+                    empty++;
+                    sum += 0.9 * slow_best(after | 1ull << 4 * k, T, shape, true) + 0.1 * slow_best(after | 2ull << 4 * k, T, shape, true);
+                }
+        best = empty && sum / empty > best ? sum / empty : best;
+    }
+    return best;
+}
 static float slow_chance(u64 b, int T, int shape)
 {
     const int in_place = IN_PLACE(shape);
@@ -251,28 +301,7 @@ static float slow_chance(u64 b, int T, int shape)
             continue;
         empty++;
         for (int tile = 1; tile <= 2; tile++) {
-            float best = 0;
-            u64 full = b | (u64)tile << 4 * k;
-            for (int d = 0; d < 4; d++) {
-                int score, made = 0;
-                u64 after = slow_move(full, d, &score);
-                bool shifted = after == full;
-                for (int c = 0; c < 16; c++)
-                    if (c < in_place)
-                        shifted |= at(after, c) != at(full, c);
-                    else
-                        made += at(after, c) >= T;
-                if (shifted)
-                    continue;
-                float v = 0;
-                if (!made)
-                    v = slow_chance(after, T, shape);
-                else if (shape != FIVE)
-                    v = 1;
-                else if (made == 1 && at(after, 5) == T) /* the first of two; six are in place now */
-                    v = slow_chance((after & ~FIXED[SIX]) | STAND_IN[SIX], T, SIX);
-                best = v > best ? v : best;
-            }
+            float best = slow_best(b | (u64)tile << 4 * k, T, shape, false);
             sum += best * (tile == 1 ? 0.9 : 0.1);
         }
     }
@@ -313,7 +342,9 @@ static int compare_tables(int shape, int T, int *likely)
                 float best = 0;
                 all_moves(b | (e & -e) * tile, after, reward);
                 for (int d = 0; d < 4; d++)
-                    if (reward[d] >= 0 && (after[d] & FIXED[shape]) == STAND_IN[shape])
+                    if (reward[d] >= 0 && !at_home(&after[d], shape))
+                        best = fmaxf(best, trip(after[d], T, shape, trips, &rng));
+                    else if (reward[d] >= 0)
                         best = fmaxf(best, at_least(after[d], T) & ~FIXED[shape] ? made(after[d], T, shape, &rng) : chance(after[d], T, shape, &rng));
                 sum += best * (tile == 1 ? 0.9f : 0.1f) / __builtin_popcountll(empty_cells(b));
             }
@@ -334,13 +365,14 @@ static int compare_all(int *likely)
 }
 static void check_tables(void)
 {
-    lowest[FIVE] = highest[FIVE] = lowest[SIX] = 4, highest[SIX] = lowest[SEVEN] = highest[SEVEN] = 5;
+    lowest[FIVE] = highest[FIVE] = lowest[SIX] = 3, highest[SIX] = lowest[SEVEN] = highest[SEVEN] = 4;
+    hopeless = 0;
     OK(make_room(0.03), "no room for the small tables");
     build_tables(4, false);
     OK(!no_room, "%lld boards didn't fit", (long long)no_room);
     int likely = 0, there = compare_all(&likely), left;
     long long all = boards_kept;
-    OK(there == all && there > 100000, "%lld boards, but %d are found", all, there);
+    OK(there == all && there > 10000, "%lld boards, but %d are found", all, there);
     prune(0.7f);
     OK(boards_kept == likely && likely < there, "keeps %lld of the %d likely boards", (long long)boards_kept, likely);
     left = compare_all(&(int){INT_MIN});
@@ -348,19 +380,31 @@ static void check_tables(void)
     munmap(buckets, nbuckets * sizeof *buckets);
 
     /* So full that some boards end up in the bucket after their own. As chance has it, a few find both buckets full, as
-     * in the real tables (0.04% there): no more than one in 10,000. */
-    OK(make_room(2.0 * all / SLOTS * sizeof *buckets / (1 << 30)), "no room for tight tables");
+     * in the real tables (0.04% there): no more than one in 1,000. */
+    OK(make_room(1.75 * all / SLOTS * sizeof *buckets / (1 << 30)), "no room for tight tables");
     build_tables(4, false);
     int guests = 0;
     for (u64 i = 0; i < nbuckets; i++)
         for (int j = 0; j < buckets[i].used; j++)
-            guests += buckets[i].mid[j] >> 4 & 1;
-    OK(guests > 20 && no_room <= all / 10000, "%lld boards, %d of them in the next bucket, %lld without room", all, guests, (long long)no_room);
+            guests += buckets[i].mid[j] >> 3 & 1;
+    OK(guests > 20 && no_room <= all / 1000, "%lld boards, %d of them in the next bucket, %lld without room", all, guests, (long long)no_room);
     prune(0); /* forgets none, but may move some back */
     there = compare_all(&(int){INT_MIN}); /* the boards that didn't fit leave holes in what follows from the others */
     OK(there == boards_kept, "loses %lld boards in the next bucket", boards_kept - there);
+
+    /* the same from a file, but not if it has other tables in it or isn't whole */
+    const char *path = "check.tables";
+    OK(!use_tables(path), "reads tables that aren't there");
+    OK(save_tables(path), "can't write %s", path);
+    highest[SIX]++;
+    OK(!use_tables(path), "takes other tables for its own");
+    highest[SIX]--;
+    OK(use_tables(path), "can't read its own tables");
+    OK(compare_all(&(int){INT_MIN}) == there, "the tables in the file are others");
     munmap(buckets, nbuckets * sizeof *buckets);
-    lowest[FIVE] = 8, highest[FIVE] = 9, lowest[SIX] = 7, highest[SIX] = lowest[SEVEN] = highest[SEVEN] = 10;
+    OK(!truncate(path, 5000) && !use_tables(path), "takes half a file");
+    unlink(path);
+    lowest[FIVE] = 8, highest[FIVE] = 10, lowest[SIX] = 7, highest[SIX] = lowest[SEVEN] = highest[SEVEN] = 10;
     OK(!make_room(0.01), "takes too little room for telling boards apart");
 
     for (int n = 0; n < 100000; n++) {
@@ -369,7 +413,7 @@ static void check_tables(void)
         for (int k = 0; k < 16; k++)
             OK((at_least(b, T) >> 4 * k & 15) == (at(b, k) >= T ? 8 : 0), "cells of at least %d in %016llx", T, (long long)b);
     }
-    OK(messy(0x5566, 9) && messy(0x555, 10) && !messy(0x5566, 8) && !messy(0x5564, 9) && !messy(0x44335678, 10), "messy boards");
+    OK(messy(0x5566, 9, FIVE) && messy(0x555, 10, FIVE) && !messy(0x5566, 8, FIVE) && !messy(0x5564, 9, FIVE) && !messy(0x44335678, 10, FIVE) && !messy(0x5566, 10, SIX), "messy boards");
 }
 
 /* what is saved comes back, and a damaged file or a full card does no harm */

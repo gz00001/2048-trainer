@@ -33,6 +33,18 @@ test("the player for the largest tiles halves boards and follows the endgame tab
   assert.match(run.stdout, /all good/, run.stdout + run.stderr);
 });
 
+test("a network for the road to one tile learns it, and what it learned survives being saved", opts, () => {
+  const program = join(work, "chain"), road = join(work, "512.road"), starts = join(work, "starts.txt");
+  execFileSync("gcc", ["-O3", ...flags, "-o", program, join(src, "chain.c"), "-lpthread", "-lm"]);
+  // a 256 and a few small tiles, on the way to a 512
+  writeFileSync(starts, Array.from({ length: 400 }, (_, i) => `8${"0".repeat(i % 7)}1${"0".repeat(i % 5)}2`.padEnd(16, "0")).join("\n") + "\n");
+  const run = (...more: string[]) => execFileSync(program, [road, "--goal", "9", "--starts", starts, "--from", "1", "--tables", "0", ...more], { encoding: "utf8" });
+  const learned = [...run("--minutes", "0.2", "--every", "4", "--head-start", "0.2").matchAll(/test ([\d.]+)%/g)].map((m) => Number(m[1]));
+  assert.ok(learned.at(-1)! > 90, `gets there in ${learned.join("%, ")}% of games`);
+  const again = Number(/([\d.]+)% of 2000 games/.exec(run("--test", "2000"))![1]);
+  assert.ok(Math.abs(again - learned.at(-1)!) < 0.01, `${again}% after reading it again, not ${learned.at(-1)}%`);
+});
+
 test("the trainer trains, reports, pauses, saves and carries on", opts, async () => {
   const program = join(work, "train");
   const dir = join(work, "data"), run = join(work, "run");

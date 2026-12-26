@@ -4,9 +4,13 @@
  *
  *   gcc -O3 -mcpu=native -fno-strict-aliasing -o bot bot.c -lpthread -lm
  *   ./bot best.net --socket /run/user/1000/bot.sock     answers whoever connects: a board in, a move out
+ *   ./bot best.net --web /tmp/bot.sock                  answers many moves at once, for the web page in space/
  *   ./bot best.net --games 300                          plays on its own copy of the game to see how far it gets
  *
- * --tables   how many GB the endgame tables may take (default 3.1, which holds all of them; 0 is none)
+ * --tables   how many GB the endgame tables may take (default 3.6, which holds all of them; 0 is none)
+ * --keep-tables  the file to keep them in: making them takes a quarter of an hour, reading them a minute
+ * --road     a network of chain.c for the road to one big tile; once for each of them
+ * --road-look  how many tiles to look ahead with those (default 1)
  * --threads  how many processor cores to use (default 4)
  * --look     how many tiles to look ahead (default 1)
  * and with --games:
@@ -24,12 +28,12 @@
  * 3 left, 4 no move left, and 8 more if the move is from the tables.
  */
 #define _GNU_SOURCE
-#include "endgame.h"
+#include "ends.h"
 #include "net.h"
 #include <sys/socket.h>
 #include <sys/un.h>
 
-static int threads = 4, look = 1;
+static int threads = 4, look = 1, road_look = 1;
 static u64 which = 1;
 
 static double now(void)
@@ -196,6 +200,8 @@ typedef struct {
 typedef struct { /* what one game's moves are worked out with */
     seen_t *seen;
     wall_t wall;
+    chain_seen_t *road_seen;
+    int road; /* the goal of the network that road_seen is about */
 } mind_t;
 
 static float after_move(mind_t *m, u64 b, int look);
@@ -246,59 +252,112 @@ static float after_move(mind_t *m, u64 b, int look)
 
 /* ---- the tables' move ---- */
 
-static inline u64 turned(u64 b, int turn)
-{
-    if (turn & 4)
-        b = transpose(b);
-    if (turn & 1)
-        b = flip(b);
-    return turn & 2 ? mirror(b) : b;
-}
-
-/* The best move by the tables, if in one of the turns of the board the five, six or seven largest tiles are in place:
- * all different, the wall among them if there is one, and the smallest where another can get to it. Returns if its
- * chance is good enough to follow it. The last 1024 of a full row of big tiles is worth trying at a much smaller chance,
- * and the very last step to a 131072 at any. */
+/* The best move by the tables: to a board with the five, six or seven largest tiles in place in one of its turns, all
+ * different, the wall among them if there is one, and the smallest where another can get to it. Or away from one, if the
+ * next move can put them back. If there are several plans, the one that makes the largest tile: the others are only steps
+ * on the way to it, and have a better chance for that reason alone. Returns if there is one that is good enough to follow.
+ * The last 1024 of a full row of big tiles is worth trying at a much smaller chance, and the very last step to a 131072
+ * at any. */
 #define FOLLOW 0.1f
 #define FOLLOW_AT_THE_END 0.01f
+typedef struct {
+    int shape, T, last; /* the last cell in place */
+    u32 big;            /* which tiles are, a bit for each, the wall as a 65536 */
+} plan_t;
+
+/* x in this turn, with the wall at a cell or at -1: are they in place? */
+static bool in_place(const plan_t *p, u64 x, int at_wall)
+{
+    static const int REACHED[SHAPES] = {4, 2, 3}; /* the cells before are walled in by the others */
+    const int smallest = p->shape == FIVE ? p->T + 1 : p->T;
+    u32 seen = 0;
+    bool reached = false;
+    if (at_wall > p->last)
+        return false;
+    for (int i = 0; i <= p->last; i++) {
+        int v = i == at_wall ? 16 : cell_of(x, i);
+        seen |= 1u << v;
+        reached |= v == smallest && i >= REACHED[p->shape];
+    }
+    return reached && seen == p->big;
+}
 static bool table_move(u64 b, const u64 after[4], const int reward[4], wall_t wall, int *move, float *its_chance)
 {
-    float best = -1, need = 1;
-    if (!buckets)
+    float best = -1;
+    int making = 0;
+    u64 none = 0;
+    if (!atomic_load_explicit(&complete, memory_order_acquire))
         return false;
-    for (int shape = 0; shape < SHAPES; shape++)
+    for (int shape = 0; shape < SHAPES; shape++) {
+        plan_t p = {shape, 0, IN_PLACE(shape) - 1, 0};
+        int count[17] = {0}, v = 16, n = 0;
+        for (int k = 0; k < 16; k++)
+            count[k == wall.cell ? 16 : cell_of(b, k)]++;
+        for (; v && n < IN_PLACE(shape) && count[v] < 2; v--) /* the largest ones, all different */
+            n += count[v], p.big |= (u32)count[v] << v;
+        if (n < IN_PLACE(shape))
+            continue;
+        /* the smallest is v + 1. Six or seven in place need one more like it, five two that are half as large */
+        p.T = shape == FIVE ? v : v + 1;
+        if (p.T < lowest[shape] || p.T > highest[shape] || (shape == FIVE && count[v]))
+            continue;
         for (int turn = 0; turn < 8; turn++) {
             const u64 mask = FIXED[shape], x = turned(b, turn);
-            const int last = IN_PLACE(shape) - 1, at_wall = wall.cell < 0 ? -1 : __builtin_ctzll(turned(15ULL << 4 * wall.cell, turn)) / 4;
-            int smallest = 99, where = 0, T;
-            u32 seen = 0;
-            if (at_wall > last)
-                continue;
-            for (int i = 0; i <= last; i++) {
-                int v = i == at_wall ? 16 : cell_of(x, i);
-                seen |= 1u << v;
-                if (v < smallest)
-                    smallest = v, where = i;
-            }
-            /* six or seven in place need one more like the last, five two that are half as large */
-            T = shape == FIVE ? smallest - 1 : smallest;
-            T = T < highest[shape] ? T : highest[shape];
-            if (T < lowest[shape] || __builtin_popcount(seen) != last + 1 || at_least(x, T) & ~mask)
-                continue;
-            if (where < (shape == FIVE ? 4 : shape == SIX ? 2 : 3)) /* walled in by the others */
-                continue;
+            const int at_wall = wall.cell < 0 ? -1 : __builtin_ctzll(turned(15ULL << 4 * wall.cell, turn)) / 4;
+            const bool now = in_place(&p, x, at_wall);
             for (int d = 0; d < 4; d++) {
-                u64 a = turned(after[d], turn), none = 0;
+                u64 a = turned(after[d], turn);
+                float c = 0;
                 if (!allowed(after[d], reward[d], wall))
                     continue;
-                float p = (a & mask) != (x & mask) ? 0 : at_least(a, T) & ~mask ? made(a, T, shape, &none) : chance(a, T, shape, &none);
-                if (p > best)
-                    best = p, *move = d, need = shape == SEVEN ? 0 : T == 10 && shape == SIX ? FOLLOW_AT_THE_END : FOLLOW;
+                if ((a & mask) == (x & mask) ? now : in_place(&p, a, at_wall))
+                    c = at_least(a, p.T) & ~mask ? made(a, p.T, shape, &none) : chance(a, p.T, shape, &none);
+                else if (now) { /* every large tile as the stand-in for its place */
+                    u64 y = a;
+                    for (int k = 0; k < 16; k++)
+                        for (int i = 0; i <= p.last; i++)
+                            if (cell_of(a, k) == cell_of(x, i))
+                                y = (y & ~(15ULL << 4 * k)) | (STAND_IN[shape] >> 4 * i & 15) << 4 * k;
+                    c = trip(y, p.T, shape, trips, &none);
+                } else
+                    continue;
+                /* a plan with too little hope counts as none, but its move is better than nothing to say */
+                int T = c > 0 && c >= (shape == SEVEN ? 0 : p.T == 10 ? FOLLOW_AT_THE_END : FOLLOW) ? p.T : 0;
+                if (T > making || (T == making && c > best))
+                    best = c, *move = d, making = T;
             }
         }
+    }
     if (its_chance)
         *its_chance = best;
-    return best > 0 && best >= need;
+    return making > 0;
+}
+
+/* ---- the move of a network for the road to one big tile (chain.h) ---- */
+
+static road_t *roads[18]; /* by their goal */
+
+/* The road that a board is on: to the tile twice as large as its largest. Its chain has to be clean, each tile in it
+ * only once: two of the same are about to merge, and the other network can do that. */
+static int road_move(mind_t *m, const uint8_t *cells, float *its_chance)
+{
+    int top = 0, move;
+    bool pair;
+    u64 b;
+    for (int k = 0; k < 16; k++)
+        top = cells[k] > top ? cells[k] : top;
+    const road_t *R = top < 16 ? roads[top + 1] : NULL;
+    if (!R)
+        return -1;
+    int length = chain_of(R, cells, &b, &pair);
+    if (pair || length < R->from)
+        return -1;
+    if (m->road != R->goal) {
+        memset(m->road_seen, 0, sizeof *m->road_seen << CHAIN_SEEN);
+        m->road = R->goal;
+    }
+    *its_chance = chain_best(R, m->road_seen, b, length, road_look, &move);
+    return move;
 }
 
 /* the move for a board, or -1 */
@@ -323,6 +382,9 @@ static int any_move(const uint8_t *b)
     }
     return best;
 }
+
+/* what the network hopes for against what the tables know */
+static float optimism = 0.7f;
 
 /* the move for a board with any tiles, or -1 */
 static int decide(mind_t *m, const uint8_t *cells, bool *by_table)
@@ -361,11 +423,78 @@ static int decide(mind_t *m, const uint8_t *cells, bool *by_table)
     all_moves(packed, after, reward);
     for (int d = 0; d < 4; d++)
         some |= allowed(after[d], reward[d], wall);
-    return some ? choose(m, packed, after, reward, by_table) : any_move(cells); /* only the wall can move: too bad */
+    if (!some) /* only the wall can move: too bad */
+        return any_move(cells);
+    if (!walls) {
+        float road = 0, table = -1;
+        int along = road_move(m, cells, &road), d;
+        if (along >= 0) {
+            table_move(packed, after, reward, wall, &d, &table);
+            *by_table = table > 0 && table > optimism * road;
+            return *by_table ? d : along;
+        }
+    }
+    return choose(m, packed, after, reward, by_table);
 }
-static mind_t new_mind(void) { return (mind_t){calloc(1 << SEEN, sizeof(seen_t)), NO_WALL}; }
+static mind_t new_mind(void) { return (mind_t){.seen = calloc(1 << SEEN, sizeof(seen_t)), .wall = NO_WALL, .road_seen = calloc(1 << CHAIN_SEEN, sizeof(chain_seen_t))}; }
+static void forget_mind(mind_t *m)
+{
+    free(m->seen);
+    free(m->road_seen);
+}
 
 /* ---- answering ---- */
+
+/* The new tile of the original game's page: first which tile, then where, counting the empty cells column by column.
+ * `s` is where the page's random numbers are (space/bot.js makes them with next_random too). */
+static void tile_of_the_page(uint8_t *b, u32 *s)
+{
+    int empty[16], n = 0, tile = next_random(s) / 4294967296.0 < 0.9 ? 1 : 2;
+    for (int x = 0; x < 4; x++)
+        for (int y = 0; y < 4; y++)
+            if (!b[4 * y + x])
+                empty[n++] = 4 * y + x;
+    if (n)
+        b[empty[(int)(next_random(s) / 4294967296.0 * n)]] = tile;
+}
+/* A web page asks for up to MANY moves at once: its board, its random numbers and how many. The answer is the board and
+ * the random numbers after them, how many there are (fewer if the game is over), and a character for each, 0 to 3.
+ * The moves don't depend on the random numbers, which only say what the page will do in between. */
+#define MANY 1000
+typedef struct {
+    uint8_t cells[16];
+    u32 random, count;
+} page_t;
+static void *answer_page(void *arg)
+{
+    int line = (intptr_t)arg;
+    mind_t m = new_mind();
+    struct {
+        page_t page;
+        char moves[MANY];
+    } a;
+    while (recv(line, &a.page, sizeof a.page, MSG_WAITALL) == sizeof a.page) {
+        u32 n = 0, count = a.page.count < MANY ? a.page.count : MANY;
+        bool fine = true;
+        for (int k = 0; k < 16; k++)
+            fine &= a.page.cells[k] < 18;
+        for (; fine && n < count; n++) {
+            bool by_table;
+            int d = decide(&m, a.page.cells, &by_table);
+            if (d < 0)
+                break;
+            play_move(a.page.cells, d, a.page.cells);
+            tile_of_the_page(a.page.cells, &a.page.random);
+            a.moves[n] = '0' + d;
+        }
+        a.page.count = n;
+        if (send(line, &a, sizeof a.page + n, MSG_NOSIGNAL) != (ssize_t)(sizeof a.page + n))
+            break;
+    }
+    close(line);
+    forget_mind(&m);
+    return NULL;
+}
 
 static void *answer(void *arg)
 {
@@ -380,10 +509,10 @@ static void *answer(void *arg)
             break;
     }
     close(line);
-    free(m.seen);
+    forget_mind(&m);
     return NULL;
 }
-static int serve(const char *path)
+static int serve(const char *path, void *(*answer)(void *))
 {
     struct sockaddr_un at = {.sun_family = AF_UNIX};
     int s = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -459,7 +588,7 @@ static void *play_games(void *arg)
         played += n;
         by_tables += tabled;
     }
-    free(m.seen);
+    forget_mind(&m);
     return arg;
 }
 static int measure(void)
@@ -512,8 +641,10 @@ static int read_starts(const char *path)
 }
 
 /* the options of one measurement, or of the whole program; false if one is wrong */
-static const char *net_path, *socket_path;
-static double gigabytes = 3.1;
+static const char *net_path, *socket_path, *web_path, *road_paths[8];
+static int nroads;
+static double gigabytes = 3.6;
+static const char *tables_path;
 static bool options(int argc, char **argv, bool first)
 {
     const char *start = NULL, *keep = NULL;
@@ -521,14 +652,19 @@ static bool options(int argc, char **argv, bool first)
     bool wrong = argc % 2;
     ngames = until = nkeep = 0;
     nstarts = 0;
-    look = 1;
+    look = road_look = 1;
     for (int i = 0; i + 1 < argc; i += 2) {
         char *v = argv[i + 1];
         if (first && !strcmp(argv[i], "--socket")) socket_path = v;
+        else if (first && !strcmp(argv[i], "--web")) web_path = v;
         else if (first && !strcmp(argv[i], "--tables")) gigabytes = atof(v);
+        else if (first && !strcmp(argv[i], "--keep-tables")) tables_path = v;
+        else if (!strcmp(argv[i], "--optimism")) optimism = atof(v);
         else if (first && !strcmp(argv[i], "--threads")) threads = atoi(v);
         else if (!strcmp(argv[i], "--games")) ngames = atoi(v);
         else if (!strcmp(argv[i], "--seed")) which = atoi(v);
+        else if (first && !strcmp(argv[i], "--road") && nroads < 8) road_paths[nroads++] = v;
+        else if (!strcmp(argv[i], "--road-look")) road_look = atoi(v);
         else if (!strcmp(argv[i], "--look")) look = atoi(v);
         else if (!strcmp(argv[i], "--start")) start = v;
         else if (!strcmp(argv[i], "--until")) until = atoi(v);
@@ -537,7 +673,7 @@ static bool options(int argc, char **argv, bool first)
         else if (!strcmp(argv[i], "--plan") && first) ;
         else wrong = true;
     }
-    if (wrong || threads < 1 || threads > 16 || look < 0 || look > 3 || !list != !keep)
+    if (wrong || threads < 1 || threads > 16 || look < 0 || look > 3 || road_look < 0 || road_look > 4 || !list != !keep)
         return false;
     if (start && !read_starts(start)) {
         fprintf(stderr, "no boards in %s\n", start);
@@ -589,6 +725,12 @@ static int follow(const char *plan)
     return 0;
 }
 
+static void *tables_later(void *arg)
+{
+    make_tables(threads, tables_path);
+    return arg;
+}
+
 int main(int argc, char **argv)
 {
     const char *plan = NULL;
@@ -596,8 +738,8 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--plan"))
             plan = argv[i + 1];
     net_path = argv[1];
-    if (argc < 4 || !options(argc - 2, argv + 2, true) || !!socket_path + (ngames > 0) + !!plan != 1) {
-        fprintf(stderr, "usage: bot NETWORK (--socket PATH | --games N | --plan FILE) [--tables GB] [--threads N] [--look N] [--seed N] [--start FILE] [--until N] [--keep-at N,... --pool P]\n");
+    if (argc < 4 || !options(argc - 2, argv + 2, true) || !!socket_path + !!web_path + (ngames > 0) + !!plan != 1) {
+        fprintf(stderr, "usage: bot NETWORK (--socket PATH | --web PATH | --games N | --plan FILE) [--tables GB [--keep-tables FILE]] [--threads N] [--look N] [--seed N] [--start FILE] [--until N] [--keep-at N,... --pool P]\n");
         return 2;
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -616,16 +758,37 @@ int main(int argc, char **argv)
             const uintptr_t page = sysconf(_SC_PAGESIZE), from = (uintptr_t)(cells + sets[i].at), to = from + (size_t)sets[i].tab * LARGE * sizeof *cells;
             madvise((void *)((from + page - 1) / page * page), to / page * page - (from + page - 1) / page * page, MADV_DONTNEED);
         }
-    if (gigabytes > 0) {
-        if (!make_room(gigabytes)) {
-            fprintf(stderr, "%.2f GB is too little for the tables, or more than there is\n", gigabytes);
+    build_chain_rows();
+    known = by_table;
+    for (int i = 0; i < nroads; i++) {
+        u32 head[2] = {0};
+        FILE *f = fopen(road_paths[i], "rb");
+        road_t *R = malloc(sizeof *R);
+        bool ok = f && fread(head, sizeof head, 1, f) == 1 && head[1] >= 13 && head[1] <= 16;
+        if (f)
+            fclose(f);
+        if (ok)
+            build_road(R, head[1], false);
+        if (!ok || read_road(R, road_paths[i]) < 1) {
+            fprintf(stderr, "can't read %s\n", road_paths[i]);
             return 1;
         }
-        build_tables(threads, true);
-        printf("%.0f million boards in the tables, %.2f million without room\n", boards_kept / 1e6, no_room / 1e6);
+        roads[R->goal] = R;
     }
+    if (gigabytes > 0 && !make_room(gigabytes)) {
+        fprintf(stderr, "%.2f GB is too little for the tables, or more than there is\n", gigabytes);
+        return 1;
+    }
+    if (web_path) { /* visitors don't wait for the tables: until they are there the network plays alone */
+        pthread_t t;
+        if (gigabytes > 0 && !pthread_create(&t, NULL, tables_later, NULL))
+            pthread_detach(t);
+        return serve(web_path, answer_page);
+    }
+    if (gigabytes > 0)
+        make_tables(threads, tables_path);
     if (socket_path)
-        return serve(socket_path);
+        return serve(socket_path, answer);
     if (plan)
         return follow(plan);
     measure();

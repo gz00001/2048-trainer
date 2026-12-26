@@ -3,12 +3,15 @@
  * train.c trains with it, play.c plays with it and check.c checks it.
  *
  * Rules, random numbers, patterns and test games are those of src/core, so scores compare exactly.
- * For 64-bit Arm (it uses NEON).
+ * Made for 64-bit Arm (it uses NEON). Playing works on other 64-bit processors too, only slower; learning doesn't.
  */
 #ifndef ENGINE_H
 #define ENGINE_H
 
+#if defined(__ARM_NEON) && !defined(PLAIN_C) /* PLAIN_C is for checking the other way on an Arm */
+#define WITH_NEON
 #include <arm_neon.h>
+#endif
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -270,10 +273,18 @@ static inline void look_up(u64 b, u32 *restrict ix)
 }
 /* Start loading them into the cache. Not with __builtin_prefetch: that becomes a prfm with a shifted index, which
  * makes a Raspberry Pi 5 (Cortex-A76) load the wrong memory and costs a third of the speed. */
+static inline void fetch_from(const void *c)
+{
+#ifdef __aarch64__
+    __asm__ volatile("prfm pldl1keep, [%0]" : : "r"(c));
+#else
+    __builtin_prefetch(c);
+#endif
+}
 static inline void fetch(const u32 *ix)
 {
     for (int i = 0; i < LOOKUPS; i++)
-        __asm__ volatile("prfm pldl1keep, [%0]" : : "r"(&cells[ix[i]]));
+        fetch_from(&cells[ix[i]]);
 }
 
 /* A weight nobody has learned yet counts as the same weight in the set before (weight promotion), so a new stage of
@@ -316,17 +327,10 @@ static __attribute__((noinline)) float value_inherited(const u32 *ix)
     }
     return sum;
 }
-/* before learning, write down what the new weights inherit */
-static __attribute__((noinline)) void inherit(const u32 *ix)
-{
-    for (int i = 0; i < LOOKUPS; i++)
-        if (cells[ix[i]].w == 0)
-            cells[ix[i]].w = inherited(ix[i]);
-}
-
 /* what a board is worth; *fresh: it uses weights nobody has learned yet */
 static inline float value(const u32 *ix, int *fresh)
 {
+#ifdef WITH_NEON
     float32x4_t sum = vdupq_n_f32(0);
     uint32x4_t none = vdupq_n_u32(0);
     for (int i = 0; i < LOOKUPS; i += 4) {
@@ -339,9 +343,30 @@ static inline float value(const u32 *ix, int *fresh)
     }
     *fresh = ix[0] >= sets[0].at + sets[0].tab * LARGE && vmaxvq_u32(none);
     return __builtin_expect(*fresh, 0) ? value_inherited(ix) : vaddvq_f32(sum) + unknown;
+#else
+    /* added up in the same order, so both ways give the same moves */
+    float sum[4] = {0};
+    int none = 0;
+    for (int i = 0; i < LOOKUPS; i++) {
+        float w = cells[ix[i]].w;
+        none |= w == 0;
+        sum[i & 3] += w;
+    }
+    *fresh = ix[0] >= sets[0].at + sets[0].tab * LARGE && none;
+    return __builtin_expect(*fresh, 0) ? value_inherited(ix) : (sum[0] + sum[1]) + (sum[2] + sum[3]) + unknown;
+#endif
 }
 
+#ifdef WITH_NEON
 /* ---- learning ---- */
+
+/* before learning, write down what the new weights inherit */
+static __attribute__((noinline)) void inherit(const u32 *ix)
+{
+    for (int i = 0; i < LOOKUPS; i++)
+        if (cells[ix[i]].w == 0)
+            cells[ix[i]].w = inherited(ix[i]);
+}
 
 static inline uint32x4_t noise(uint32x4_t *s)
 {
@@ -354,7 +379,7 @@ static inline uint32x4_t noise(uint32x4_t *s)
 
 /* Move a board's value towards `err` higher: each weight takes its share of alpha * err, times its own learning rate.
  * Returns how far the value moved. The new statistics are rounded up or down by chance, so small steps still count. */
-static inline float learn_board(const u32 *ix, float err, float alpha, uint32x4_t *rnd)
+static inline float learn_board(cell_t *cells, const u32 *ix, float err, float alpha, uint32x4_t *rnd)
 {
     if (err == 0)
         return 0;
@@ -413,11 +438,12 @@ static inline double learn_game(const u64 *boards, const float *rewards, int n, 
         float v = value(ring[t & 3], &fresh), err = target - v;
         if (fresh)
             inherit(ring[t & 3]);
-        v += learn_board(ring[t & 3], err, alpha, &rnd);
+        v += learn_board(cells, ring[t & 3], err, alpha, &rnd);
         squares += (double)err * err;
         target = rewards[t] + (1 - lambda) * v + lambda * target;
     }
     return squares;
 }
 
+#endif /* WITH_NEON */
 #endif

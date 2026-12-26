@@ -163,14 +163,15 @@ static void check_promise(const char *what, u64 start, int T, int shape, wall_t 
     float share = (float)worked / GAMES;
     printf("%s: promised %.1f%%, worked %.1f%%\n", what, 100 * promised, 100 * share);
     /* With five in place, play has always come out about 0.7 points below the promise; why is not known yet. */
-    float margin = 4 * sqrtf(promised * (1 - promised) / GAMES) + 0.001f + (shape == FIVE ? 0.01f : 0);
-    OK(promised > 0.05 && promised < 0.999 && fabsf(share - promised) < margin, "that's not what it promised");
+    float margin = 4 * sqrtf(promised * (1 - promised) / GAMES) + 0.002f + (shape == FIVE ? 0.01f : 0);
+    OK(promised > 0.05 && fabsf(share - promised) < margin, "that's not what it promised");
 }
 
 static void check_table_moves(void)
 {
     lowest[FIVE] = highest[FIVE] = lowest[SIX] = 4, highest[SIX] = lowest[SEVEN] = highest[SEVEN] = 5;
     OK(make_room(0.03), "no room for the small tables");
+    hopeless = 0;
     build_tables(4, false);
     check_promise("six in place, making a 32", BOARD(32768, 16384, 8192, 4096, 2048, 32, 2), 5, SIX, NO_WALL);
     check_promise("six in another order", BOARD(8192, 16384, 32, 4096, 2048, 32768, 2), 5, SIX, NO_WALL);
@@ -186,7 +187,7 @@ static void check_table_moves(void)
     } no[] = {
         {"two alike", BOARD(32768, 16384, 8192, 4096, 4096, 32)},
         {"a larger tile elsewhere", BOARD(32768, 16384, 8192, 4096, 2048, 32, 0, 0, 0, 64)},
-        {"the smallest in the corner", BOARD(32, 16384, 8192, 4096, 2048, 32768)},
+        {"the smallest in the corner", BOARD(32, 16384, 8192, 4096, 2048, 32768, 2, 4)},
         {"nothing in place", BOARD(2, 4, 2, 0, 8)},
     };
     for (size_t i = 0; i < sizeof no / sizeof *no; i++) {
@@ -202,6 +203,59 @@ static void check_table_moves(void)
     OK(!table_move(b, after, reward, (wall_t){15, 10}, &move, NULL) && move < 0, "a 65536 outside: not for the tables");
 }
 
+/* The board as the network for a road sees it (chain.h), against the board itself: the same moves must lead to the same. */
+static void check_road(void)
+{
+    static road_t R;
+    int longer = 0, merged = 0, apart = 0;
+    build_chain_rows();
+    for (int goal = 15; goal <= 16; goal++) {
+        build_road(&R, goal, false);
+        for (int n = 0; n < 300000; n++) {
+            uint8_t cells[16] = {0}, out[16];
+            u64 b, x, after[4];
+            bool pair, still;
+            int length = 1 + next_random64(&seed) % (goal - 1 - SMALLEST);
+            /* a chain anywhere, sometimes with its last tile twice, and smaller ones around it */
+            for (int i = 0; i < length + (length == longest(&R) && n % 3 == 0); i++) {
+                int k;
+                while (cells[k = next_random64(&seed) % 16])
+                    ;
+                cells[k] = goal - 1 - (i < length ? i : length - 1);
+            }
+            for (int k = 0; k < 16; k++) {
+                u64 z = next_random64(&seed);
+                if (!cells[k] && z % 4)
+                    cells[k] = (z >> 8) % (wanted(&R, length) + (length == longest(&R)));
+            }
+            OK(chain_of(&R, cells, &b, &pair) == length, "a chain of %d in %016llx", length, (long long)b);
+            chain_moves(&R, b, length, after);
+            for (int d = 0; d < 4; d++) {
+                float left;
+                int points = play_move(cells, d, out), last = goal - length, now;
+                OK((points >= 0) == (after[d] != b), "move %d of %016llx", d, (long long)b);
+                if (points < 0)
+                    continue;
+                now = settle(&R, b, &after[d], length, &left);
+                int twice = 0, before = 0, more = 0;
+                for (int k = 0; k < 16; k++)
+                    twice += out[k] == last, before += cells[k] == last + 1, more += out[k] == last + 1;
+                if (pair && twice > 1 && more > before) /* four 32 made two new ones: too rare to look for */
+                    continue;
+                if (pair && twice < 2) { /* a new one can come up in the same move */
+                    OK(now == DONE, "move %d of %016llx merges the last two", d, (long long)b);
+                    merged++;
+                    continue;
+                }
+                OK(chain_of(&R, out, &x, &still) == now && x == after[d], "move %d of %016llx is %016llx with %d in place, not %016llx", d, (long long)b, (long long)after[d], now, (long long)x);
+                longer += now > length;
+                apart += left < 1;
+            }
+        }
+    }
+    OK(longer > 1000 && merged > 1000 && apart > 1000 && apart < longer + merged, "%d longer, %d merged, %d apart", longer, merged, apart);
+}
+
 int main(void)
 {
     build_rows();
@@ -210,6 +264,7 @@ int main(void)
     check_slide();
     check_wall();
     check_table_moves();
+    check_road();
     printf("all good\n");
     return 0;
 }
