@@ -1,9 +1,11 @@
 /*
- * Checks engine.h against slow, obvious versions of the same things and against numbers from src/core, and that what
- * the trainer saves comes back.
- *   gcc -O2 -mcpu=native -fno-strict-aliasing -o check check.c -lm && ./check
+ * Checks engine.h and endgame.h against slow, obvious versions of the same things and against numbers from src/core, and
+ * that what the trainer saves comes back.
+ *   gcc -O2 -mcpu=native -fno-strict-aliasing -o check check.c -lpthread -lm && ./check
  */
+#include "endgame.h"
 #include "net.h"
+#include <limits.h>
 #include <signal.h>
 #include <sys/resource.h>
 
@@ -32,6 +34,31 @@ static u64 some_board(int largest)
     return b;
 }
 
+/* one move, cell by cell */
+static u64 slow_move(u64 b, int d, int *score)
+{
+    u64 out = 0;
+    *score = 0;
+    for (int line = 0; line < 4; line++) {
+        int cell[4], v[4], m = 0;
+        for (int i = 0; i < 4; i++) /* from the side the tiles move to */
+            cell[i] = d == UP ? i * 4 + line : d == DOWN ? (3 - i) * 4 + line : d == LEFT ? line * 4 + i : line * 4 + 3 - i;
+        for (int i = 0; i < 4; i++)
+            if (at(b, cell[i]))
+                v[m++] = at(b, cell[i]);
+        for (int i = 0, o = 0; i < m; i++, o++) {
+            int x = v[i];
+            if (i + 1 < m && v[i + 1] == x) {
+                *score += 2 << x;
+                x = x < 15 ? x + 1 : 15;
+                i++;
+            }
+            out |= (u64)x << 4 * cell[o];
+        }
+    }
+    return out;
+}
+
 static void check_moves(void)
 {
     for (int n = 0; n < 300000; n++) {
@@ -39,25 +66,8 @@ static void check_moves(void)
         int reward[4];
         all_moves(b, after, reward);
         for (int d = 0; d < 4; d++) {
-            u64 out = 0;
-            int score = 0;
-            for (int line = 0; line < 4; line++) {
-                int cell[4], v[4], m = 0;
-                for (int i = 0; i < 4; i++) /* from the side the tiles move to */
-                    cell[i] = d == UP ? i * 4 + line : d == DOWN ? (3 - i) * 4 + line : d == LEFT ? line * 4 + i : line * 4 + 3 - i;
-                for (int i = 0; i < 4; i++)
-                    if (at(b, cell[i]))
-                        v[m++] = at(b, cell[i]);
-                for (int i = 0, o = 0; i < m; i++, o++) {
-                    int x = v[i];
-                    if (i + 1 < m && v[i + 1] == x) {
-                        score += 2 << x;
-                        x = x < 15 ? x + 1 : 15;
-                        i++;
-                    }
-                    out |= (u64)x << 4 * cell[o];
-                }
-            }
+            int score;
+            u64 out = slow_move(b, d, &score);
             OK(after[d] == out, "move %d of %016llx gives %016llx, not %016llx", d, (long long)b, (long long)after[d], (long long)out);
             OK(reward[d] == (out == b ? -1 : score), "move %d of %016llx scores %d", d, (long long)b, reward[d]);
         }
@@ -220,6 +230,143 @@ static void check_learning(void)
     OK(fabs(size) < 0.005, "sizes are off by %f on average", size);
     OK(fabs(rate) < 0.001, "learning rates are off by %f on average", rate);
     OK(fabs(sum / sum_want - 1) < 0.01, "the value reaches %f, not %f", sum, sum_want);
+}
+
+/* The endgame tables against the same chances worked out the slow way: for making 16 and 32, where that is quick, and
+ * for every board that can come up. */
+static float *slow_known[SHAPES];
+static float slow_chance(u64 b, int T, int shape)
+{
+    const int in_place = shape == SIX ? 6 : 5;
+    int i = 0;
+    for (int k = in_place; k < 16; k++)
+        i = i * T + at(b, k);
+    float *known = &slow_known[shape][i];
+    if (*known)
+        return *known - 1;
+    double sum = 0;
+    int empty = 0;
+    for (int k = 0; k < 16; k++) {
+        if (at(b, k))
+            continue;
+        empty++;
+        for (int tile = 1; tile <= 2; tile++) {
+            float best = 0;
+            u64 full = b | (u64)tile << 4 * k;
+            for (int d = 0; d < 4; d++) {
+                int score, made = 0;
+                u64 after = slow_move(full, d, &score);
+                bool shifted = after == full;
+                for (int c = 0; c < 16; c++)
+                    if (c < in_place)
+                        shifted |= at(after, c) != at(full, c);
+                    else
+                        made += at(after, c) >= T;
+                if (shifted)
+                    continue;
+                float v = 0;
+                if (!made)
+                    v = slow_chance(after, T, shape);
+                else if (shape == SIX)
+                    v = 1;
+                else if (made == 1 && at(after, 5) == T) /* the first of two; six are in place now */
+                    v = slow_chance((after & ~FIXED[SIX]) | STAND_IN[SIX], T, SIX);
+                best = v > best ? v : best;
+            }
+            sum += best * (tile == 1 ? 0.9 : 0.1);
+        }
+    }
+    *known = 1 + (empty ? sum / empty : 0);
+    return *known - 1;
+}
+/* Not every board is in a table: once a move is a sure thing, nobody looks at the others. So for every board that is
+ * there, compare its chance, and also the one that follows from the best moves by the table after every new tile.
+ * Returns how many are there. */
+static int compare_tables(int shape, int T, int *likely)
+{
+    u64 rng = 1, all = pow8[T] * T * T * (shape == FIVE ? T : 1);
+    int there = 0;
+    slow_known[FIVE] = calloc(pow8[T] * T * T * T, sizeof(float));
+    slow_known[SIX] = calloc(pow8[T] * T * T, sizeof(float));
+    if (T >= lowest[FIVE] && T <= highest[FIVE]) /* also leads to boards with six in place */
+        slow_chance(STAND_IN[FIVE], T, FIVE);
+    slow_chance(STAND_IN[shape], T, shape);
+    for (u64 i = 0; i < all; i++) {
+        if (!slow_known[shape][i])
+            continue;
+        u64 b = STAND_IN[shape], x = i;
+        for (int k = 15; k >= IN_PLACE(shape); k--, x /= T)
+            b |= x % T << 4 * k;
+        if (!find(key(b, T, shape)))
+            continue;
+        there++;
+        float want = slow_known[shape][i] - 1, got = chance(b, T, shape, &rng), sum = 0;
+        OK(fabsf(got - want) < 0.002f, "%s, making %d: %016llx has a chance of %f, not %f", SHAPE_NAME[shape], 1 << T, (long long)b, got, want);
+        *likely += got >= 0.7f;
+        if (*likely < 0) /* not all boards that follow are there any more */
+            continue;
+        for (u64 e = empty_cells(b); e; e &= e - 1)
+            for (int tile = 1; tile <= 2; tile++) {
+                u64 after[4];
+                int reward[4];
+                float best = 0;
+                all_moves(b | (e & -e) * tile, after, reward);
+                for (int d = 0; d < 4; d++)
+                    if (reward[d] >= 0 && (after[d] & FIXED[shape]) == STAND_IN[shape])
+                        best = fmaxf(best, at_least(after[d], T) & ~FIXED[shape] ? made(after[d], T, shape, &rng) : chance(after[d], T, shape, &rng));
+                sum += best * (tile == 1 ? 0.9f : 0.1f) / __builtin_popcountll(empty_cells(b));
+            }
+        OK(fabsf(sum - want) < 0.002f, "%s, making %d: the best moves from %016llx have a chance of %f, not %f", SHAPE_NAME[shape], 1 << T, (long long)b, sum, want);
+    }
+    free(slow_known[FIVE]);
+    free(slow_known[SIX]);
+    return there;
+}
+static int compare_all(int *likely)
+{
+    int there = 0;
+    for (int shape = 0; shape < SHAPES; shape++)
+        for (int T = lowest[shape]; T <= highest[shape]; T++)
+            there += compare_tables(shape, T, likely);
+    return there;
+}
+static void check_tables(void)
+{
+    lowest[FIVE] = highest[FIVE] = lowest[SIX] = 4, highest[SIX] = 5;
+    OK(make_room(0.03), "no room for the small tables");
+    build_tables(4, false);
+    OK(!no_room, "%lld boards didn't fit", (long long)no_room);
+    int likely = 0, there = compare_all(&likely), left;
+    long long all = boards_kept;
+    OK(there == all && there > 100000, "%lld boards, but %d are found", all, there);
+    prune(0.7f);
+    OK(boards_kept == likely && likely < there, "keeps %lld of the %d likely boards", (long long)boards_kept, likely);
+    left = compare_all(&(int){INT_MIN});
+    OK(left == likely, "%d of the %d likely boards are found", left, likely);
+    munmap(buckets, nbuckets * sizeof *buckets);
+
+    /* so full that some boards end up in the bucket after their own */
+    OK(make_room(2.0 * all / SLOTS * sizeof *buckets / (1 << 30)), "no room for tight tables");
+    build_tables(4, false);
+    int guests = 0;
+    for (u64 i = 0; i < nbuckets; i++)
+        for (int j = 0; j < buckets[i].used; j++)
+            guests += buckets[i].mid[j] >> 4 & 1;
+    OK(guests > 20 && !no_room, "%d boards in the next bucket, %lld without room", guests, (long long)no_room);
+    prune(0); /* forgets none, but may move some back */
+    there = compare_all(&likely);
+    OK(there == boards_kept, "loses %lld boards in the next bucket", boards_kept - there);
+    munmap(buckets, nbuckets * sizeof *buckets);
+    lowest[FIVE] = 8, highest[FIVE] = 9, lowest[SIX] = 7, highest[SIX] = 10;
+    OK(!make_room(0.01), "takes too little room for telling boards apart");
+
+    for (int n = 0; n < 100000; n++) {
+        u64 b = some_board(15);
+        int T = 1 + n % 15;
+        for (int k = 0; k < 16; k++)
+            OK((at_least(b, T) >> 4 * k & 15) == (at(b, k) >= T ? 8 : 0), "cells of at least %d in %016llx", T, (long long)b);
+    }
+    OK(messy(0x5566, 9) && messy(0x555, 10) && !messy(0x5566, 8) && !messy(0x5564, 9) && !messy(0x44335678, 10), "messy boards");
 }
 
 /* what is saved comes back, and a damaged file or a full card does no harm */
@@ -393,6 +540,7 @@ int main(void)
     check_look_up();
     check_inheritance();
     check_learning();
+    check_tables();
     check_best();
     check_files();
     check_progress();

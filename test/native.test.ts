@@ -20,9 +20,15 @@ async function until(what: string, ready: () => boolean, ms = 20_000) {
   for (const end = Date.now() + ms; !ready(); await sleep(50)) assert.ok(Date.now() < end, `waited too long: ${what}`);
 }
 
-test("the engine agrees with src/core and the network survives being saved", opts, () => {
+test("the engine agrees with src/core, the network survives being saved, and the endgame tables are exact", opts, () => {
   const check = join(work, "check");
   execFileSync("gcc", ["-O2", ...flags, "-o", check, join(src, "check.c"), "-lpthread", "-lm"]);
+  assert.match(execFileSync(check, { cwd: work, encoding: "utf8" }), /all good/);
+});
+
+test("the player for the largest tiles halves boards and follows the endgame tables", opts, () => {
+  const check = join(work, "check_bot");
+  execFileSync("gcc", ["-O2", ...flags, "-o", check, join(src, "check_bot.c"), "-lpthread", "-lm"]);
   assert.match(execFileSync(check, { cwd: work, encoding: "utf8" }), /all good/);
 });
 

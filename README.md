@@ -16,7 +16,7 @@ Live: https://2048bot.pages.dev
 
 ```
 npm install
-npm test             # engine and learner tests; on 64-bit Arm Linux also those of native/
+npm test             # engine and learner tests; on 64-bit Arm Linux also those of native/ and official/
 npm run bench -- --net n5x8 --seconds 120   # local learning curve
 npm run dev          # local trainer and dashboard on http://localhost:8787
 npm run deploy       # build the dashboard and deploy the trainer Worker
@@ -45,7 +45,25 @@ gcc -O3 -mcpu=native -fno-strict-aliasing -o play play.c -lpthread -lm
 - **Heat.** It pauses at 70 C (`--max-temp`) and carries on 8 degrees lower.
 - **Watching and controlling it.** The folder of `--status` also gets `history.json`, every test so far. An empty file named `pause` there makes it wait, with everything kept in memory, until the file is removed. One named `save` makes it save now.
 
-The site doesn't use it yet. An earlier plan for that is in `docs/superpowers/specs/2026-12-14-big-network-design.md`.
+### Playing the original up to a 65536
+
+`official/play.ts` plays [Gabriele Cirulli's original 2048](https://github.com/gabrielecirulli/2048), its own files and unchanged, in Firefox. It goes on, game after game, until one of them has made a 65536.
+
+```
+git clone https://github.com/gabrielecirulli/2048 GAME
+gcc -O3 -mcpu=native -fno-strict-aliasing -o native/bot native/bot.c -lpthread -lm
+node official/play.ts GAME --bot native/bot --net DIR/best.net --keep GAMES   # the options are at the top of play.ts
+node official/proof.ts GAMES/65536-...                                        # check a kept game again
+native/bot DIR/best.net --games 300                                           # how far it gets, on its own copy of the game
+```
+
+- **Nothing about the game is different.** Every game starts from an empty board, every move is a key press that the page can't tell from a real one, and there is no undo. The game picks the new tiles itself. After each move the player reads the state that the game saves in the browser anyway.
+- **The proof.** A game that made it is kept with all its moves, the state the game saved, a picture and the browser's storage. `proof.ts` goes through it from the first tile to the last: every board has to be the one before it, after that key, plus exactly one new 2 or 4, and the score has to be the game's own.
+- **The player** (`native/bot.c`) looks one tile ahead with the network. From a 16384 on, the network gets to see the board with its largest tiles halved, down to the first gap: 32768 16384 2048 becomes 8192 4096 2048. Nothing about which tiles can be merged changes, and it has practised those boards far more often.
+- **Endgame tables** (`native/endgame.h`) take over once the five or six largest tiles are in place. They hold the exact chance of making the next one without moving those: 667 million boards in 3 GB, worked out in under 3 minutes at every start.
+- **Its own copy of the game** is only there to think ahead and to practise. The tests play the original's code and compare every move.
+
+The site doesn't use any of this yet. An earlier plan for that is in `docs/superpowers/specs/2026-12-14-big-network-design.md`.
 
 ## Desktop viewer
 
