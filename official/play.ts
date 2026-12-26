@@ -9,8 +9,9 @@
  * GAME        the folder with the original's index.html
  * --bot       the player (native/bot.c), and
  * --net       its network
- * --keep DIR  where a game that made it is kept: its moves, the state the game saved, a picture, and the browser's
- *             storage, to open it again. It is checked first (proof.ts).
+ * --keep DIR  where a game that made it is kept: its moves and when they were made (video.ts makes a video of them),
+ *             the state the game saved, a picture, and the browser's storage, to open it again. It is checked first
+ *             (proof.ts).
  * --goal      the tile (default 131072)
  * --milestone a tile on the way (default 65536): the game is kept there too, with its moves so far, the state and a
  *             picture, and when it ends, all its moves and its last state are added
@@ -24,14 +25,15 @@
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFile, renameSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { connect, type AddressInfo } from "node:net";
-import { extname, join, normalize } from "node:path";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { Firefox } from "./firefox.ts";
+import { pageOf } from "./page.ts";
 import { check } from "./proof.ts";
+import type { Times } from "./video.ts";
 
 const { values: option, positionals: [game] } = parseArgs({
   allowPositionals: true,
@@ -82,18 +84,15 @@ await new Promise<void>((ready) => createInterface(bot.stdout).on("line", (line)
 /** Every board of the game that a window is playing, with the key that was pressed on it. */
 const played: string[][] = Array.from({ length: Number(option.windows) }, () => []);
 
-const TYPES: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff": "font/woff", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon" };
-const web = createServer((request, answer) => {
-  const path = normalize(new URL(request.url ?? "/", "http://localhost").pathname);
-  readFile(join(game, path.endsWith("/") || path.endsWith("\\") ? "index.html" : path), (error, data) => {
-    answer.writeHead(error ? 404 : 200, { "content-type": TYPES[extname(path)] ?? "text/html" });
-    answer.end(data);
-  });
-});
+/** And when each board was there: the first one when it is seen, and every other one with the key that made it. */
+const times: Times[] = played.map(() => ({ best: 0, ms: [] }));
+const now = () => Math.round(performance.now() * 100) / 100;
+
+const web = pageOf(game);
 
 /* A WebSocket, as far as it is needed here: a board of 16 digits in base 32 comes in, one character goes back. */
 web.on("upgrade", (request, line) => {
-  const moves = played[Number(request.url!.slice(1))], player = connect(socket);
+  const id = Number(request.url!.slice(1)), moves = played[id], { ms } = times[id], player = connect(socket);
   const accept = createHash("sha1").update(request.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
   line.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
   for (const [one, other] of [[line, player], [player, line]]) {
@@ -102,6 +101,7 @@ web.on("upgrade", (request, line) => {
   }
   player.on("data", (answer) => {
     moves.push(`${moves.pop()} ${"urdl-"[(answer[0] - 48) & 7]}`);
+    ms.push(now());
     line.write(Buffer.from([0x81, 1, answer[0]]));
   });
   let got = Buffer.alloc(0);
@@ -113,6 +113,7 @@ web.on("upgrade", (request, line) => {
       if ((got[0] & 15) === 8) return void line.destroy();
       const board = got.subarray(6, 6 + length).map((byte, i) => byte ^ mask[i & 3]).toString();
       got = got.subarray(6 + length);
+      if (!moves.length) ms.push(now());
       moves.push(board);
       player.write(Buffer.from(Array.from(board, (digit) => parseInt(digit, 32)).reverse()));
     }
@@ -192,6 +193,8 @@ async function keepGame(firefox: Firefox, id: number, state: string, tile: numbe
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "state.json"), state);
   writeFileSync(join(dir, "moves.txt"), played[id].join("\n") + "\n");
+  const { best, ms } = times[id];
+  writeFileSync(join(dir, "times.json"), JSON.stringify({ best, ms: ms.map((at) => Math.round((at - ms[0]) * 100) / 100) }));
   const onlyKeys = await firefox.run("arguments[0](!window.notARealKey)");
   await firefox.call("WebDriver:SetWindowRect", { width: 700, height: 1000 }); // the score and the whole board
   await firefox.run("scrollTo(0, 0); setTimeout(arguments[0], 3000)"); // until it is drawn
@@ -211,6 +214,12 @@ async function keepGame(firefox: Firefox, id: number, state: string, tile: numbe
   }
 }
 
+/** Another game begins in this window. */
+async function begin(firefox: Firefox, id: number): Promise<void> {
+  played[id].length = times[id].ms.length = 0;
+  times[id].best = await firefox.run("arguments[0](Number(localStorage.bestScore ?? 0))");
+}
+
 /** Plays in one window until the goal is reached there. */
 async function play(id: number): Promise<void> {
   for (;;) {
@@ -220,7 +229,7 @@ async function play(id: number): Promise<void> {
       open.add(firefox);
       await firefox.open(`http://127.0.0.1:${port}/`);
       await firefox.run("document.addEventListener('keydown', (key) => { if (!key.isTrusted) window.notARealKey = true; }); arguments[0]()");
-      played[id].length = 0;
+      await begin(firefox, id);
       let passed = ""; // where this game was kept at the milestone
       for (let kept = false; ; ) {
         const stretch = await firefox.runAsBrowser(PLAY, port, id, goal, passed ? 0 : milestone, kept);
@@ -236,7 +245,7 @@ async function play(id: number): Promise<void> {
             writeFileSync(join(passed, "last-state.json"), stretch.last);
             passed = "";
           }
-          played[id].length = 0;
+          await begin(firefox, id);
           await firefox.click(".retry-button");
         } else throw new Error(stretch.why);
       }

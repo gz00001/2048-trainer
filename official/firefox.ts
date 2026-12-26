@@ -40,18 +40,18 @@ export class Firefox {
   #asked = 0;
   readonly #waiting = new Map<number, { done: (value: any) => void; failed: (error: Error) => void }>();
 
-  private constructor(profile: string, show: boolean) {
+  private constructor(profile: string, show: boolean, prefs: object, env: Record<string, string>) {
     this.profile = profile;
     rmSync(profile, { recursive: true, force: true });
     mkdirSync(profile, { recursive: true });
-    writeFileSync(join(profile, "user.js"), Object.entries(PREFS).map(([name, value]) => `user_pref("${name}", ${JSON.stringify(value)});\n`).join(""));
+    writeFileSync(join(profile, "user.js"), Object.entries({ ...PREFS, ...prefs }).map(([name, value]) => `user_pref("${name}", ${JSON.stringify(value)});\n`).join(""));
     const how = ["--marionette", "--remote-allow-system-access", "--no-remote", "--new-instance", "--profile", profile];
-    this.#process = spawn("firefox", show ? how : ["--headless", ...how], { stdio: "ignore" });
+    this.#process = spawn("firefox", show ? how : ["--headless", ...how], { stdio: "ignore", env: { ...process.env, ...env } });
     this.#process.on("error", () => {}); // there is no Firefox: start() says so
   }
 
-  static async start(profile: string, show = false): Promise<Firefox> {
-    const firefox = new Firefox(profile, show), written = join(profile, "MarionetteActivePort");
+  static async start(profile: string, show = false, prefs: object = {}, env: Record<string, string> = {}): Promise<Firefox> {
+    const firefox = new Firefox(profile, show, prefs, env), written = join(profile, "MarionetteActivePort");
     try {
       for (const end = Date.now() + 60_000; !firefox.#line; await sleep(200)) {
         if (Date.now() > end || firefox.#process.exitCode !== null) throw new Error("Firefox doesn't start");

@@ -9,6 +9,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { check, press, tiles } from "../official/proof.ts";
+import { pictures } from "../official/video.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const original = process.env.ORIGINAL_2048 ?? join(homedir(), "trainer-2048", "official");
@@ -48,6 +49,39 @@ test("a kept game is checked from the first tile to the last", () => {
   assert.deepEqual(tiles("hg00000000000000").slice(14), [65536, 131072]);
   assert.deepEqual(press(tiles("00000000000000ff"), "l"), { after: [65536, ...Array(15).fill(0)], points: 65536 });
   assert.equal(press(tiles("0000000000000gg0"), "r").points, 131072);
+});
+
+/** Makes a video of a kept game and looks at some of its pictures: do they show the board of that moment? */
+function checkVideo(dir: string) {
+  if (spawnSync("ffmpeg", ["-version"]).status !== 0) return;
+  const made = spawnSync(process.execPath, [join(root, "official", "video.ts"), original, dir, "--fps", "4", "--hold", "0.5", "--work", work], { encoding: "utf8", timeout: 100_000 });
+  assert.equal(made.status, 0, made.stderr);
+  const file = join(dir, "game.mp4"), { ms } = JSON.parse(readFileSync(join(dir, "times.json"), "utf8")), shown = pictures(ms, 4, 0.5);
+  const about = execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_name,width,height,r_frame_rate,nb_frames", "-of", "csv=p=0", file], { encoding: "utf8" }).trim();
+  assert.equal(about, `h264,1920,1080,4/1,${shown.length}`);
+  // the colour of an empty cell, of a 2 to a 2048, and of everything after it; any two of them are 17 apart or more
+  const COLOURS = [[205, 193, 180], [238, 228, 218], [237, 224, 200], [242, 177, 121], [245, 149, 99], [246, 124, 95], [246, 94, 59], [237, 207, 114], [237, 204, 97], [237, 200, 80], [237, 197, 63], [237, 194, 46], [60, 58, 50]];
+  const boards = readFileSync(join(dir, "moves.txt"), "utf8").trim().split("\n").map((line) => tiles(line.slice(0, 16)));
+  const look = [0, 1, 2, 3, 4, 5].map((i) => Math.floor((i * (shown.length - 4)) / 5)); // before the last board, which moves.txt doesn't have
+  const size = 1920 * 1080 * 3, seen = execFileSync("ffmpeg", ["-v", "error", "-i", file, "-vf", `select=${look.map((n) => `eq(n\\,${n})`).join("+")},scale=flags=accurate_rnd+full_chroma_int,format=rgb24`, "-fps_mode", "passthrough", "-f", "rawvideo", "-"], { maxBuffer: size * 7 });
+  assert.equal(seen.length, size * look.length);
+  look.forEach((n, i) => {
+    boards[shown[n]].forEach((tile, cell) => { // just above its number; the yellow ones light up what is beside them a little
+      const at = size * i + 3 * (1920 * Math.round(382 + 177.6 * (cell >> 2)) + Math.round(693 + 177.6 * (cell % 4)));
+      const right = COLOURS[tile ? Math.min(Math.log2(tile), 12) : 0], off = Math.hypot(...right.map((part, k) => part - seen[at + k]));
+      assert.ok(off < 14, `picture ${n}, ${ms[shown[n]]} ms: cell ${cell} should be a ${tile} and is ${off} off`);
+    });
+  });
+}
+
+test("a video shows every board when it was there", () => {
+  // four boards, the last one after a wait; ten pictures a second, and the last one stays for 0.3 s
+  assert.deepEqual(pictures([5000, 5150, 5160, 5600], 10, 0.3), [0, 0, 2, 2, 2, 2, 3, 3, 3, 3]);
+  // a board is there from its own time on, and every picture is as long as the one before
+  assert.deepEqual(pictures([0, 100, 200], 10, 0), [0, 1, 2]);
+  assert.equal(pictures([0, 190_000], 60, 5).length, 195 * 60 + 1);
+  // a last board between two pictures is still seen
+  assert.deepEqual(pictures([0, 101], 10, 0), [0, 0, 1]);
 });
 
 test("the fast copy of the game behaves like the original", { skip: can ? false : "needs 64-bit Arm Linux, gcc and the original" }, () => {
@@ -124,6 +158,7 @@ test("plays the original in Firefox until the goal, and keeps the game", { skip:
   assert.ok(statSync(join(dir, "screen.png")).size > 5000);
   assert.ok(readdirSync(join(dir, "storage")).some((name) => name.startsWith("http+++127.0.0.1")), "the browser's storage is kept");
   assert.equal(files(), "", "the original's files are unchanged");
+  checkVideo(dir);
   if (process.env.KEEP_TEST_GAME) cpSync(dir, process.env.KEEP_TEST_GAME, { recursive: true });
   // nothing stays behind
   assert.ok(!readdirSync(work).some((name) => name.startsWith("2048-")), "its working folder is gone");
