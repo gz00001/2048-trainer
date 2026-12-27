@@ -3,7 +3,7 @@
  *
  * The file has a header, the tests so far, then every weight that has been learned, in blocks of 4096: which block,
  * which of its weights, and 6 bytes for each of those (the weight itself exactly, its learning rate less so). Then the
- * same for the roads to a 32768 and a 65536 (chain.h), with 4 bytes for a weight. A checksum ends it. It is written
+ * same for the roads to a 16384, a 32768 and a 65536 (chain.h), with 4 bytes for a weight. A checksum ends it. It is written
  * beside the old file and swapped in, so a power cut leaves one whole file, old or new.
  */
 #ifndef NET_H

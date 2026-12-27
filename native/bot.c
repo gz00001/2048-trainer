@@ -9,7 +9,7 @@
  * --tables   how many GB the endgame tables may take (default 3.6, which holds all of them; 0 is none)
  * --keep-tables  the file to keep them in: making them takes a quarter of an hour, reading them a minute
  * --threads  how many processor cores to use (default 4)
- * --look     how many tiles to look ahead (default 1), and --road-look on the road to a 32768 or a 65536 (default 1)
+ * --look     how many tiles to look ahead (default 1), and --road-look on the road to a 16384 or more (default 1)
  * and with --games:
  * --seed     which games (default 1; 0 is the trainer's test games)
  * --start FILE              start from the boards in FILE, one a line, instead of an empty board

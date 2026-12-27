@@ -1,5 +1,5 @@
 /*
- * The part of the network for the road to one big tile, a 32768 or a 65536. It says how likely it is to get there.
+ * The part of the network for the road to one big tile, a 16384, 32768 or 65536. It says how likely it is to get there.
  *
  * On the way to a 65536 the board holds a 32768, then a 16384 too, then an 8192 and so on: a chain, each half the one
  * before. None of these can merge until a second one of the smallest is made, and then everything falls together. So
@@ -158,6 +158,7 @@ static inline int chain_of(const road_t *R, const uint8_t *cells16, u64 *board, 
 /* ---- the network ---- */
 
 static road_t *roads[17]; /* by their goal */
+static int shortest = 17; /* the goal of the first one */
 
 /* besides its weights */
 static void know_nothing(road_t *R)
@@ -202,6 +203,7 @@ static road_t *build_road(int goal, bool to_learn)
     }
     R->cells = to_learn ? room : NULL;
     R->weights = to_learn ? NULL : room;
+    shortest = goal < shortest ? goal : shortest;
     return roads[goal] = R;
 }
 
@@ -314,19 +316,42 @@ static inline int chain_choose(const road_t *R, u64 b, int length, u64 *next, in
     return best;
 }
 
-/* the road that a board is on: to the tile twice as large as its largest. NULL if there is none, if its chain is too
- * short, or if one of its tiles is there twice: those are about to merge, and the other part of the network can do that */
-static inline const road_t *road_of(const uint8_t *cells16, u64 *board, int *length)
+static inline const road_t *if_on_it(const road_t *R, const uint8_t *cells16, u64 *board, int *length)
 {
-    int top = 0;
     bool pair;
-    for (int k = 0; k < 16; k++)
-        top = cells16[k] > top ? cells16[k] : top;
-    const road_t *R = top < 16 ? roads[top + 1] : NULL;
     if (!R || R->from == CHAINS)
         return NULL;
     *length = chain_of(R, cells16, board, &pair);
     return pair || *length < R->from ? NULL : R;
+}
+/* The road that a board is on: to the tile twice as large as its largest. NULL if there is none, if its chain is too
+ * short, or if one of its tiles is there twice: those are about to merge, and the other part of the network can do that.
+ *
+ * If that road can't help, a shorter one often can: with 32768 4096 2048 1024 the next thing to make is an 8192, and with
+ * 32768 16384 4096 2048 too. The road to a 32768 does just that from 16384 8192 4096 2048 on, before anything else
+ * merges. So it gets to see the tiles above the first gap halved, and the road to a 16384 after that. */
+static inline const road_t *road_of(const uint8_t *cells16, u64 *board, int *length)
+{
+    uint8_t seen[16];
+    int top = 0, there[32] = {0};
+    for (int k = 0; k < 16; k++)
+        seen[k] = cells16[k], top = seen[k] > top ? seen[k] : top, there[seen[k]]++;
+    for (; top + 1 >= shortest; top--) {
+        const road_t *R = if_on_it(top < 16 ? roads[top + 1] : NULL, seen, board, length);
+        if (R)
+            return R;
+        int gap = top;
+        while (gap && there[gap] == 1)
+            gap--;
+        if (!gap || there[gap])
+            return NULL;
+        for (int v = gap; v < top; v++)
+            there[v] = 1;
+        there[top] = 0;
+        for (int k = 0; k < 16; k++)
+            seen[k] -= seen[k] > gap;
+    }
+    return NULL;
 }
 
 /* the same looking ahead: the chance, over every tile that can come */

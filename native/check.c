@@ -599,6 +599,46 @@ static void check_files(void)
     unknown = 0;
 }
 
+/* which road leads to the next tile that a board needs, and what that road gets to see */
+static void check_roads(void)
+{
+    static const struct { u64 board; int goal; u64 seen; } on[] = {
+        {0xedcb010203000000, 15, 0xedcb010203000000}, /* its own road */
+        {0xfdcb010203000000, 15, 0xedcb010203000000}, /* another 16384 beside a 32768 */
+        {0xfecb010203000000, 15, 0xedcb010203000000}, /* an 8192 beside 32768 16384 */
+        {0xfedb010203000000, 15, 0xedcb010203000000}, /* a 4096 */
+        {0xfecba10203000000, 15, 0xedcba10203000000}, /* a longer chain below the gap */
+        {0xfed0a10203000000, 10, 0x9870610203000000}, /* too short for the road to a 32768: seven steps to the other one */
+        {0xeecb010203000000, 0, 0},                   /* two that are about to merge */
+        {0xfddb010203000000, 0, 0},
+        {0xfdcbb10203000000, 0, 0},
+        {0x9876010203000000, 10, 0x9876010203000000},
+        {0xf987610203000000, 10, 0x9876510203000000}, /* nothing between the 32768 and a 512 */
+        {0xa876010203000000, 10, 0x9876010203000000}, /* 1024 256 128 64: a 512 is next */
+        {0xb876010203000000, 10, 0x9876010203000000}, /* the same after two steps */
+        {0x0000000000000021, 0, 0},
+    };
+    const int before[] = {roads[10]->from, roads[15]->from};
+    roads[10]->from = roads[15]->from = FIRST;
+    for (size_t i = 0; i < sizeof on / sizeof *on; i++) {
+        uint8_t cells16[16];
+        u64 b = 0, want = 0;
+        int length = 0, wanted_length = 0;
+        bool pair;
+        for (int k = 0; k < 16; k++)
+            cells16[k] = on[i].board >> 4 * k & 15;
+        const road_t *R = road_of(cells16, &b, &length);
+        OK((R ? R->goal : 0) == on[i].goal, "%016llx is on the road to %d, not %d", (long long)on[i].board, R ? R->goal : 0, on[i].goal);
+        if (!R)
+            continue;
+        for (int k = 0; k < 16; k++)
+            cells16[k] = on[i].seen >> 4 * k & 15;
+        wanted_length = chain_of(R, cells16, &want, &pair);
+        OK(b == want && length == wanted_length, "%016llx is seen as %016llx", (long long)on[i].board, (long long)b);
+    }
+    roads[10]->from = before[0], roads[15]->from = before[1];
+}
+
 /* playing and learning for a while must make it better at the game */
 static void check_progress(void)
 {
@@ -648,6 +688,7 @@ int main(void)
     check_tables();
     check_best();
     check_files();
+    check_roads();
     check_progress();
     printf("all good\n");
     return 0;

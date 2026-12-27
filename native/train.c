@@ -12,13 +12,13 @@
  * --round       practice moves between two tests, in millions (default 250)
  * --test-games  how many games a test has (default 2000)
  *
- * --late        how much of the practice goes to the roads to a 32768 and a 65536 (default 0.5, once there are any)
+ * --late        how much of the practice goes to the roads to a 16384, a 32768 and a 65536 (default 0.5)
  * --tables      how many GB the exact endgame tables for those may take (default 0.75, 0 is none)
  * --alpha       how strongly it learns (default 1). For the last rounds before every save it learns more gently, because
  *               at full strength it keeps overshooting: --settle 0 leaves that out
  *
  * It plays practice games against itself and learns from each one: whole games, and for the last part of the network the
- * way to a 32768 and a 65536 in pieces (late.h). After every round it plays the same whole games as a test, without
+ * way to a 16384, a 32768 and a 65536 in pieces (late.h). After every round it plays the same whole games as a test, without
  * learning and without looking ahead. The first 128 are the site's own test games, so `site` in the status compares
  * directly with the champion on the site.
  *
@@ -72,7 +72,7 @@ static int threads = 3, ntest = 2000;
 static double max_temp = 70, save_hours = 2, round_moves = 250e6, late_part = 0.5, gigabytes = 0.75;
 static float full_alpha = 1, alpha = 1, lambda = 0.5;
 static bool settles = true;
-static int goals[MAX_ROADS] = {15, 16}, ngoals = 2;
+static int goals[MAX_ROADS] = {14, 15, 16}, ngoals = 3;
 
 static worker_t *workers;
 static int64_t started_at, last_save;
@@ -502,6 +502,7 @@ static void keep_at(const char *name, bool test)
 }
 
 /* play the test games; false if the program is stopping */
+static int64_t moves_at_test; /* the last one */
 static bool run_test(const char *name)
 {
     for (int i = 0; i < nlate; i++) /* before the test, so that it tests what is saved */
@@ -540,14 +541,17 @@ static bool run_test(const char *name)
         snprintf(against, sizeof against, "best is still %s", points(top));
     if (!t.round)
         say("the start averages %s", points(t.avg));
+    else if (moves == moves_at_test)
+        say("round %d, without practice: %s, %s%s", t.round, points(t.avg), against, tiles);
     else
         say("round %d: %s, %s%s (%s moves/s%s)", t.round, points(t.avg), against, tiles, points(speed), alpha < full_alpha ? ", settling" : "");
     for (int i = 0; i < nlate; i++) {
         char text[500];
         report_late(&late[i], text, sizeof text);
-        if (*text)
+        if (*text && moves > moves_at_test)
             say("%s", text);
     }
+    moves_at_test = moves;
     return true;
 }
 
@@ -565,9 +569,11 @@ static float strength(double hours_a_round)
     return rounds <= NGENTLE ? full_alpha * GENTLE[rounds - 1] : full_alpha;
 }
 
+static atomic_bool tables_wanted; /* and not there yet */
 static void *work_out_tables(void *arg)
 {
     make_tables(threads, NULL);
+    atomic_store(&tables_wanted, false);
     return arg;
 }
 
@@ -649,12 +655,16 @@ int main(int argc, char **argv)
             add_late(roads[goal]);
     if (gigabytes > 0 && nlate) { /* the exact chances with six tiles in place, while it already trains */
         pthread_t t;
-        lowest[SIX] = late[0].net->goal - 6, highest[SIX] = late[nlate - 1].net->goal - 6;
+        /* not for the first of three roads: it does without, and they need the room */
+        lowest[SIX] = late[nlate > 2 ? nlate - 2 : 0].net->goal - 6, highest[SIX] = late[nlate - 1].net->goal - 6;
         lowest[FIVE] = lowest[SEVEN] = 1, highest[FIVE] = highest[SEVEN] = 0;
+        atomic_store(&tables_wanted, true);
         if (make_room(gigabytes) && !pthread_create(&t, NULL, work_out_tables, NULL))
             known = by_table;
-        else
+        else {
+            atomic_store(&tables_wanted, false);
             say("no room for the endgame tables: it goes without");
+        }
     }
 
     pthread_barrier_init(&gate, NULL, threads + 1);
@@ -665,8 +675,24 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+    bool known_as_kept = false;
+    for (int i = 0; i < tests_made; i++)
+        known_as_kept |= tests[i].best & KEPT;
+    moves_at_test = moves;
     if (!tests_made)
         run_test("testing the start");
+    else if (!known_as_kept) {
+        /* Parts of it were put together, so no test says how well it plays, and the next round would become the best network
+         * even if it is worse. So this counts as a round without practice, with the tables that later tests have too. */
+        while (atomic_load(&tables_wanted) && !stopping) {
+            write_status();
+            usleep(500000);
+        }
+        if (run_test("testing the start")) {
+            round_now++;
+            save();
+        }
+    }
     double round = 0; /* how long the last one took, in hours: 0 if that isn't known */
     while (!stopping) {
         const bool whole = done_in_round == 0; /* and not begun before a restart */

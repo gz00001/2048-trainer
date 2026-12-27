@@ -1,14 +1,14 @@
 /*
- * Practice for the roads to a 32768 and a 65536 (chain.h), for train.c.
+ * Practice for the roads to a 16384, a 32768 and a 65536 (chain.h), for train.c.
  *
  * Every practice game is one stage of a road: from a board where the chain just got longer to where it does so again.
  * What it learns is how likely it is to get to the goal, from how good the boards are that it leaves behind. So the last
  * stage starts to learn first, and each one some moves after the one behind it.
  *
- * Practice games start on boards of real games. Once a whole game of train.c makes the tile that a road starts with, the
- * 16384 or the 32768, that board is played on as the whole network plays, halving large tiles, until it is on the road.
+ * Practice games start on boards of real games. Once a whole game of train.c makes the tile that a road starts with, for
+ * example the 16384 on the road to a 32768, that board is played on as the whole network plays, halving large tiles, until it is on the road.
  * Whole games don't halve them, and get to other boards than those that the network meets when it counts. The practice
- * games that make a 32768 go on in the same way to the second road.
+ * games that make the tile at the end of a road go on in the same way to the next road.
  *
  * A road starts by itself once there are enough boards for it, and with what the rest of the network knows by then.
  */
