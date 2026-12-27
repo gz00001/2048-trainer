@@ -1,14 +1,15 @@
 /*
- * The network on the card, for train.c, play.c and check.c.
+ * The whole network in one file, for train.c, bot.c and check.c.
  *
  * The file has a header, the tests so far, then every weight that has been learned, in blocks of 4096: which block,
- * which of its weights, and 6 bytes for each of those (the weight itself exactly, its learning rate less so). A
- * checksum ends it. It is written beside the old file and swapped in, so a power cut leaves one whole file, old or new.
+ * which of its weights, and 6 bytes for each of those (the weight itself exactly, its learning rate less so). Then the
+ * same for the roads to a 32768 and a 65536 (chain.h), with 4 bytes for a weight. A checksum ends it. It is written
+ * beside the old file and swapped in, so a power cut leaves one whole file, old or new.
  */
 #ifndef NET_H
 #define NET_H
 
-#include "engine.h"
+#include "chain.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
@@ -49,7 +50,8 @@ static inline bool beats_kept(void)
     return true;
 }
 
-#define MAGIC 0x3154454E38343032ULL /* "2048NET1" */
+#define MAGIC 0x3254454E38343032ULL     /* "2048NET2" */
+#define MAGIC_OLD 0x3154454E38343032ULL /* "2048NET1": without roads */
 #define BLOCK 4096
 #define PIECE (4u << 20) /* read, written and summed in pieces of this size */
 
@@ -61,6 +63,11 @@ typedef struct {
     int64_t moves, games;
     double done_in_round;
 } header_t;
+typedef struct { /* one for each road, before its weights */
+    int32_t goal, first, from;
+    u32 ncells;
+    float scale[CHAINS + 1], rest[CHAINS + 1], apart;
+} road_header_t;
 
 typedef struct {
     int fd;
@@ -131,21 +138,120 @@ static bool get(file_t *f, void *p, size_t n)
 }
 
 /* A learning rate in 2 bytes: the size of its errors to about 10%, and r finer the closer it is to 0. */
-static void squeeze(const cell_t *c, unsigned char out[6])
+static void squeeze_rate(const cell_t *c, unsigned char out[2])
 {
-    memcpy(out, &c->w, 4);
     int a = (c->a - (120 << 7)) >> 5, r = sqrtf(fabsf(c->r / 32767.0f)) * 127 + 0.5f;
-    out[4] = a < 1 ? 1 : a > 255 ? 255 : a;
-    out[5] = c->r < 0 ? 256 - r : r;
+    out[0] = a < 1 ? 1 : a > 255 ? 255 : a;
+    out[1] = c->r < 0 ? 256 - r : r;
 }
-static cell_t unsqueeze(const unsigned char in[6])
+static void unsqueeze_rate(const unsigned char in[2], cell_t *c)
 {
-    cell_t c;
-    memcpy(&c.w, in, 4);
-    c.a = (in[4] << 5) + (120 << 7) + 16;
-    int r = in[5] < 128 ? in[5] : in[5] - 256;
-    c.r = r * abs(r) * (32767.0f / (127 * 127));
-    return c;
+    c->a = (in[0] << 5) + (120 << 7) + 16;
+    int r = in[1] < 128 ? in[1] : in[1] - 256;
+    c->r = r * abs(r) * (32767.0f / (127 * 127));
+}
+/* a road's weight in steps of 1/FINE */
+static int16_t in_steps(float w) { return lrintf(fminf(fmaxf(w * FINE, -32767), 32767)); }
+
+/* The weights that aren't what they are in a network that knows nothing, and a block with the number ~0 to end them. For
+ * a road that is `rest`, which differs from stage to stage. */
+static void put_weights(file_t *f, const cell_t *all, size_t count, const road_t *R)
+{
+    const int size = R ? 2 : 4;
+    size_t next = R ? R->sets[FIRST].at : count; /* where the next stage starts */
+    int length = FIRST - 1, rest = 0;
+    for (size_t at = 0; at < count && !f->failed; at += BLOCK) {
+        u64 which[BLOCK / 64] = {0}, any = 0;
+        size_t n = count - at < BLOCK ? count - at : BLOCK;
+        for (size_t i = 0; i < n; i++) {
+            const cell_t *c = &all[at + i];
+            if (at + i == next) {
+                rest = in_steps(R->rest[++length]);
+                next = length < longest(R) ? R->sets[length + 1].at : count;
+            }
+            if (R ? c->r != 0 || in_steps(c->w) != rest : c->a != 0)
+                which[i / 64] |= 1ull << i % 64, any = 1;
+        }
+        if (!any)
+            continue;
+        u32 block = at / BLOCK;
+        put(f, &block, sizeof block);
+        put(f, which, sizeof which);
+        for (size_t i = 0; i < n; i++) {
+            const cell_t *c = &all[at + i];
+            unsigned char out[6];
+            if (!(which[i / 64] >> i % 64 & 1))
+                continue;
+            memcpy(out, R ? (const void *)&(int16_t){in_steps(c->w)} : &c->w, size);
+            squeeze_rate(c, out + size);
+            put(f, out, size + 2);
+        }
+    }
+    put(f, &(u32){~0u}, 4);
+}
+/* to cells, or to a road's weights without how they learn */
+static bool get_weights(file_t *f, cell_t *to, int16_t *weights, size_t count, bool road)
+{
+    const int size = road ? 2 : 4;
+    for (;;) {
+        u32 block;
+        u64 which[BLOCK / 64];
+        if (!get(f, &block, sizeof block))
+            return false;
+        if (block == ~0u)
+            return true;
+        if (block >= (count + BLOCK - 1) / BLOCK || !get(f, which, sizeof which))
+            return false;
+        for (int i = 0; i < BLOCK; i++) {
+            const size_t at = (size_t)block * BLOCK + i;
+            unsigned char in[6];
+            int16_t steps;
+            if (!(which[i / 64] >> i % 64 & 1))
+                continue;
+            if (at >= count || !get(f, in, size + 2))
+                return false;
+            memcpy(&steps, in, 2);
+            if (weights) {
+                weights[at] = steps;
+                continue;
+            }
+            if (road)
+                to[at].w = steps * (1.0f / FINE);
+            else
+                memcpy(&to[at].w, in, 4);
+            unsqueeze_rate(in + size, &to[at]);
+        }
+    }
+}
+static void put_road(file_t *f, const road_t *R)
+{
+    road_header_t h = {.goal = R->goal, .first = FIRST, .from = R->from, .ncells = R->ncells, .apart = R->apart};
+    memcpy(h.scale, R->scale, sizeof h.scale);
+    memcpy(h.rest, R->rest, sizeof h.rest);
+    put(f, &h, sizeof h);
+    put_weights(f, R->cells, R->ncells, R);
+}
+static bool get_road(file_t *f, bool to_learn)
+{
+    road_header_t h;
+    if (!get(f, &h, sizeof h) || h.goal <= SMALLEST + FIRST || h.goal > 16 || h.first != FIRST)
+        return false;
+    road_t *R = roads[h.goal] ? roads[h.goal] : build_road(h.goal, to_learn);
+    if (h.ncells != R->ncells || h.from < FIRST || h.from > longest(R))
+        return false;
+    R->from = h.from, R->apart = h.apart;
+    memcpy(R->scale, h.scale, sizeof h.scale);
+    memcpy(R->rest, h.rest, sizeof h.rest);
+    for (int w = h.from; w <= longest(R); w++) {
+        const chain_set_t *S = &R->sets[w];
+        const size_t end = S->small + (size_t)S->small_tab * SMALL;
+        for (size_t i = S->at; i < end && R->rest[w] != 0; i++)
+            if (R->cells)
+                R->cells[i].w = R->rest[w];
+            else
+                R->weights[i] = in_steps(R->rest[w]);
+    }
+    return get_weights(f, R->cells, R->weights, R->ncells, true);
 }
 
 static inline bool write_net(const char *path, u64 *size)
@@ -156,29 +262,18 @@ static inline bool write_net(const char *path, u64 *size)
     f.failed = f.fd < 0 || !f.buf;
     if (!f.failed) {
         header_t h = {.magic = MAGIC, .nsets = nsets, .ncells = ncells, .round = round_now, .tests = tests_made, .unknown = unknown, .moves = moves, .games = games, .done_in_round = done_in_round};
+        u32 started = 0;
         for (int i = 0; i < nsets; i++)
             h.from[i] = sets[i].from;
         put(&f, &h, sizeof h);
         put(&f, tests, tests_made * sizeof *tests);
-        for (size_t at = 0; at < ncells && !f.failed; at += BLOCK) {
-            u64 which[BLOCK / 64] = {0}, any = 0;
-            size_t n = ncells - at < BLOCK ? ncells - at : BLOCK;
-            for (size_t i = 0; i < n; i++)
-                if (cells[at + i].a)
-                    which[i / 64] |= 1ull << i % 64, any = 1;
-            if (!any)
-                continue;
-            u32 block = at / BLOCK;
-            put(&f, &block, sizeof block);
-            put(&f, which, sizeof which);
-            for (size_t i = 0; i < n; i++)
-                if (cells[at + i].a) {
-                    unsigned char c[6];
-                    squeeze(&cells[at + i], c);
-                    put(&f, c, 6);
-                }
-        }
-        put(&f, &(u32){~0u}, 4);
+        put_weights(&f, cells, ncells, NULL);
+        for (int goal = 0; goal <= 16; goal++)
+            started += roads[goal] && roads[goal]->from < CHAINS;
+        put(&f, &started, sizeof started);
+        for (int goal = 0; goal <= 16; goal++)
+            if (roads[goal] && roads[goal]->from < CHAINS)
+                put_road(&f, roads[goal]);
         sum_piece(&f);
         write_out(&f, f.buf, f.n);
         write_out(&f, &f.sum, sizeof f.sum);
@@ -207,42 +302,48 @@ static inline bool write_net(const char *path, u64 *size)
     return false;
 }
 
-/* 1 if loaded, 0 if there is no such file, -1 if it is damaged or for another network */
-static inline int read_net(const char *path)
+/* nothing is learned any more */
+static inline void forget_all(void)
+{
+    madvise(cells, ncells * sizeof *cells, MADV_DONTNEED); /* all zeros again */
+    for (int goal = 0; goal <= 16; goal++)
+        if (roads[goal]) {
+            road_t *R = roads[goal];
+            madvise(R->cells ? (void *)R->cells : (void *)R->weights, R->ncells * (R->cells ? sizeof *R->cells : sizeof *R->weights), MADV_DONTNEED);
+            know_nothing(R);
+        }
+}
+
+/* 1 if loaded, 0 if there is no such file, -1 if it is damaged or for another network. Roads that aren't built yet are
+ * built as they are in the file, with how every weight learns if they are `to_learn`. */
+static inline int read_net(const char *path, bool to_learn)
 {
     struct stat st;
-    file_t f = {.fd = open(path, O_RDONLY), .buf = malloc(PIECE)};
-    if (f.fd < 0 || !f.buf)
-        return 0;
-    bool ok = fstat(f.fd, &st) == 0 && st.st_size > (off_t)(sizeof(header_t) + 8);
+    file_t f = {.fd = open(path, O_RDONLY)};
+    if (f.fd < 0)
+        return errno == ENOENT ? 0 : -1;
+    f.buf = malloc(PIECE);
+    road_t *before[17];
+    memcpy(before, roads, sizeof before);
+    bool ok = f.buf && fstat(f.fd, &st) == 0 && st.st_size > (off_t)(sizeof(header_t) + 8);
     f.left = ok ? st.st_size - 8 : 0;
     header_t h;
-    ok = ok && get(&f, &h, sizeof h) && h.magic == MAGIC && h.nsets == nsets && h.ncells == ncells && h.tests >= 0 && h.tests <= KEEP_TESTS;
+    u32 more = 0;
+    ok = ok && get(&f, &h, sizeof h) && (h.magic == MAGIC || h.magic == MAGIC_OLD) && h.nsets == nsets && h.ncells == ncells && h.tests >= 0 && h.tests <= KEEP_TESTS;
     for (int i = 0; ok && i < nsets; i++)
         ok = h.from[i] == sets[i].from;
-    ok = ok && get(&f, tests, h.tests * sizeof *tests);
-    while (ok) {
-        u32 block;
-        u64 which[BLOCK / 64];
-        ok = get(&f, &block, sizeof block);
-        if (!ok || block == ~0u)
-            break;
-        ok = block < (ncells + BLOCK - 1) / BLOCK && get(&f, which, sizeof which);
-        for (int i = 0; ok && i < BLOCK; i++)
-            if (which[i / 64] >> i % 64 & 1) {
-                unsigned char c[6];
-                ok = (size_t)block * BLOCK + i < ncells && get(&f, c, 6);
-                if (ok)
-                    cells[(size_t)block * BLOCK + i] = unsqueeze(c);
-            }
-    }
+    ok = ok && get(&f, tests, h.tests * sizeof *tests) && get_weights(&f, cells, NULL, ncells, false);
+    ok = ok && (h.magic == MAGIC_OLD || get(&f, &more, sizeof more));
+    while (ok && more--)
+        ok = get_road(&f, to_learn);
     u64 sum;
     ok = ok && f.left == 0 && f.at == f.n && read(f.fd, &sum, 8) == 8 && sum == f.sum;
     posix_fadvise(f.fd, 0, 0, POSIX_FADV_DONTNEED);
     close(f.fd);
     free(f.buf);
     if (!ok) {
-        madvise(cells, ncells * sizeof *cells, MADV_DONTNEED); /* all zeros again */
+        forget_all();
+        memcpy(roads, before, sizeof before); /* a damaged file can have a road in it that nobody asked for */
         return -1;
     }
     unknown = h.unknown;

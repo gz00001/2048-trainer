@@ -8,7 +8,7 @@
  *
  * GAME        the folder with the original's index.html
  * --bot       the player (native/bot.c), and
- * --net       its network
+ * --net       its network: one file has all of it
  * --keep DIR  where a game that made it is kept: its moves and when they were made (video.ts makes a video of them),
  *             the state the game saved, a picture, and the browser's storage, to open it again. It is checked first
  *             (proof.ts).
@@ -19,7 +19,6 @@
  * --show      shows the first window instead of hiding it
  * --tables    GB for the player's endgame tables (default: what they need)
  * --keep-tables FILE  keeps them there, so that a restart doesn't take a quarter of an hour
- * --road      a network of native/chain.c for the player, once for each of them
  * --work DIR  for the browsers' profiles, best in memory (default: a new folder in /dev/shm)
  * --port      where the page is served, on this computer only (default 8048)
  *
@@ -41,7 +40,7 @@ const { values: option, positionals: [game] } = parseArgs({
   allowPositionals: true,
   options: {
     bot: { type: "string" }, net: { type: "string" }, keep: { type: "string" }, tables: { type: "string" }, work: { type: "string" },
-    "keep-tables": { type: "string" }, road: { type: "string", multiple: true, default: [] },
+    "keep-tables": { type: "string" },
     goal: { type: "string", default: "131072" }, milestone: { type: "string", default: "65536" }, windows: { type: "string", default: "3" }, port: { type: "string", default: "8048" },
     show: { type: "boolean", default: false },
   },
@@ -77,7 +76,7 @@ process.on("SIGINT", () => end(1, "stopped"));
 /* ---- the player ---- */
 
 const socket = join(work, "bot.sock");
-const more = [...(option.tables ? ["--tables", option.tables] : []), ...(option["keep-tables"] ? ["--keep-tables", option["keep-tables"]] : []), ...option.road.flatMap((file) => ["--road", file])];
+const more = [...(option.tables ? ["--tables", option.tables] : []), ...(option["keep-tables"] ? ["--keep-tables", option["keep-tables"]] : [])];
 const bot = spawn(option.bot, [option.net, "--socket", socket, ...more], { stdio: ["ignore", "pipe", "inherit"] });
 bot.on("error", () => end(1, `can't start ${option.bot}`));
 bot.on("exit", () => ending || end(1, "the player has stopped"));

@@ -1,34 +1,46 @@
 /**
- * The network for the road from a 16384 to a 32768, as in native/chain.h, for a web page. It says how likely it is to
- * get there.
+ * The part of the network for the road to one big tile, a 32768 or a 65536, as in native/chain.h, for a web page. It says
+ * how likely it is to get there.
  *
- * On that road the board holds a 16384, then an 8192 too, then a 4096 and so on: a chain, each half the one before. None
- * of them can merge until a second one of the smallest is made, and then everything falls together. So how many there
- * are says what is still missing. On the board they are written as codes: 13 is the smallest of the chain, which the
- * next one has to be built beside, 14 the one before it, and 15 any other. With two of them it is 14 and 15.
+ * On the road to a 32768 the board holds a 16384, then an 8192 too, then a 4096 and so on: a chain, each half the one
+ * before. None of them can merge until a second one of the smallest is made, and then everything falls together. So how
+ * many there are says what is still missing. On the board they are written as codes: 13 is the smallest of the chain,
+ * which the next one has to be built beside, 14 the one before it, and 15 any other. With two of them it is 14 and 15.
  *
  * Each length of the chain has tables of its own, for the same patterns as network.ts. Their weights add up to a number
- * x, and the chance is scale / (1 + e^-x). pack-road.ts writes the file that this reads.
+ * x, and the chance is scale / (1 + e^-x). pack.ts writes the file that this reads.
  */
 import type { Table } from "./endgame.ts";
 import { LARGE, LARGE_CELLS, SMALL, SMALL_CELLS, turned, unpack } from "./network.ts";
 
-/** a 32768, and the tile that the chain never goes below: the last few are played as they are */
-export const GOAL = 15;
-const SMALLEST = 5;
-export const LONGEST = GOAL - 1 - SMALLEST;
-/** how long the chain has to be before this network plays */
-export const FROM = 4;
+/** the tile that the chain never goes below: the last few are played as they are */
+export const SMALLEST = 5;
+/** how long the chain is at least where a road begins */
+export const FIRST = 4;
 /** the weights are whole numbers of this */
 export const FINE = 1 / 256;
-export const ROAD_PIECES = 6;
 
 const DONE = -1;
-const wanted = (length: number): number => GOAL - 1 - length;
+// a road's goal is the tile it leads to: 15 is a 32768 and 16 a 65536
+export const longest = (goal: number): number => goal - 1 - SMALLEST;
+const wanted = (goal: number, length: number): number => goal - 1 - length;
 const lastCode = (length: number): number => (length < 3 ? 16 - length : 13);
-const small = (length: number): number => wanted(length) + (length === LONGEST ? 1 : 0); // nothing, and the tiles before the one wanted
-export const base = (length: number): number => small(length) + Math.min(length, 3);
-export const roadSize = (length: number): number => base(length) ** 6 * LARGE.length + base(length) ** 4 * SMALL.length;
+const small = (goal: number, length: number): number => wanted(goal, length) + (length === longest(goal) ? 1 : 0); // nothing, and the tiles before the one wanted
+const base = (goal: number, length: number): number => small(goal, length) + Math.min(length, 3);
+/** how many weights there are for one length of the chain */
+export const stageSize = (goal: number, length: number): number => base(goal, length) ** 6 * LARGE.length + base(goal, length) ** 4 * SMALL.length;
+
+/**
+ * How long a board's chain is on the road to this goal. 0 if one of its tiles is there twice: those two are about to
+ * merge, and the rest of the network can do that.
+ */
+export function chainOf(b: Uint8Array, goal: number): number {
+  const there = new Uint8Array(18);
+  for (let k = 0; k < 16; k++) there[b[k]!]!++;
+  let length = 0;
+  for (; length < longest(goal) && there[goal - 1 - length]; length++) if (there[goal - 1 - length]! > 1) return 0;
+  return length;
+}
 
 /** the cells of every row and column, in the order in which their tiles arrive, for each move: up, right, down, left */
 const LANES = new Uint8Array(64);
@@ -40,9 +52,11 @@ for (let lane = 0; lane < 4; lane++)
     LANES[48 + 4 * lane + i] = 4 * lane + i;
   }
 
-/** Moves a board of this chain one way. Its large tiles can't merge, except two of the smallest. False if nothing moves. */
-function slide(from: Uint8Array, direction: number, to: Uint8Array, length: number): boolean {
-  const last = lastCode(length);
+/**
+ * Moves a board with a chain one way. Its large tiles can't merge, except two of the smallest. In the longest chain two 32
+ * make its last tile. False if nothing moves.
+ */
+function slide(from: Uint8Array, direction: number, to: Uint8Array, last: number, isLongest: boolean): boolean {
   let moved = false;
   for (let lane = 16 * direction, end = lane + 16; lane < end; lane += 4) {
     let n = 0, waiting = 0;
@@ -50,8 +64,7 @@ function slide(from: Uint8Array, direction: number, to: Uint8Array, length: numb
       const tile = from[LANES[lane + i]!]!;
       if (!tile) continue;
       if (tile === waiting && tile <= last) {
-        // in the longest chain two 32 make its last tile
-        to[LANES[lane + n++]!] = length === LONGEST && tile === SMALLEST ? last : Math.min(tile + 1, 15);
+        to[LANES[lane + n++]!] = isLongest && tile === SMALLEST ? last : Math.min(tile + 1, 15);
         waiting = 0;
         moved = true;
       } else {
@@ -81,11 +94,16 @@ function sideBySide(b: Uint8Array, v: number, w: number): boolean {
 const boards = (n: number) => Array.from({ length: n }, () => new Uint8Array(16));
 
 export class Road {
+  readonly goal: number;
   /** the chance that the last board has */
   chance = 0;
   private tables: readonly Table[] = [];
+  private readonly from: number; // how long the chain has to be before this plays
+  private readonly longest: number;
+  // for each length of the chain
   private readonly weights: Int16Array[] = [];
-  private readonly scale: Float32Array;
+  private readonly scale: number[] = [];
+  private readonly rest: number[] = []; // what the weights that nobody has learned add up to: the others are more or less than that
   private readonly apart: number; // what is left of the chance when two tiles of the chain that follow each other aren't side by side
   private left = 1; // what the last settle() left of it
 
@@ -95,35 +113,36 @@ export class Road {
   private readonly nextAfter = new Uint8Array(16);
   private readonly digits = new Uint8Array(16);
 
-  /** The file as pack-road.ts packed it, unzipped. */
+  /** The part as pack.ts packed it, unzipped. */
   constructor(data: ArrayBuffer) {
     const head = new DataView(data);
-    this.scale = Float32Array.from({ length: LONGEST + 1 }, (_, w) => head.getFloat32(4 * w, true));
-    this.apart = head.getFloat32(4 * (LONGEST + 1), true);
-    const sizes = Array.from({ length: LONGEST + 1 - FROM }, (_, i) => roadSize(FROM + i));
-    const all = new Int16Array(sizes.reduce((sum, size) => sum + size, 0));
-    unpack(data, 4 * (LONGEST + 2), all);
-    let at = 0;
-    sizes.forEach((size, i) => (this.weights[FROM + i] = all.subarray(at, (at += size))));
+    this.goal = head.getInt32(0, true);
+    this.from = head.getInt32(4, true);
+    this.longest = longest(this.goal);
+    this.apart = head.getFloat32(8, true);
+    let size = 0, at = 12;
+    for (let w = this.from; w <= this.longest; w++, at += 8) {
+      this.scale[w] = head.getFloat32(at, true);
+      this.rest[w] = head.getFloat32(at + 4, true);
+      size += stageSize(this.goal, w);
+    }
+    const all = new Int16Array(size);
+    unpack(data, at, all);
+    for (let w = this.from, start = 0; w <= this.longest; w++) this.weights[w] = all.subarray(start, (start += stageSize(this.goal, w)));
   }
 
-  /** The move for a board whose largest tile is a 16384, or -1 if this network doesn't know it. Sets `chance`. */
+  /** The move for a board whose largest tile is half the goal, or -1 if it isn't on this road yet. Sets `chance`. */
   choose(cells: Uint8Array, tables: readonly Table[]): number {
-    const { start, after } = this;
+    const { start, after } = this, length = chainOf(cells, this.goal);
     this.tables = tables;
-    const there = new Uint8Array(18);
-    for (let k = 0; k < 16; k++) there[cells[k]!]!++;
-    // the chain ends at a tile that is there twice: those two are about to merge, and the other network can do that
-    let length = 0;
-    for (; length < LONGEST && there[GOAL - 1 - length]; length++) if (there[GOAL - 1 - length]! > 1) return -1;
-    if (length < FROM) return -1;
-    const last = GOAL - length, code = lastCode(length);
+    if (length < this.from) return -1;
+    const last = this.goal - length, code = lastCode(length);
     for (let k = 0; k < 16; k++) start[k] = cells[k]! < last ? cells[k]! : Math.min(code + cells[k]! - last, 15);
 
     let best = -1;
     this.chance = -1;
     for (let d = 0; d < 4; d++) {
-      if (!slide(start, d, after[d]!, length)) continue;
+      if (!slide(start, d, after[d]!, code, length === this.longest)) continue;
       const now = this.settle(start, after[d]!, length), left = this.left;
       let c = now === DONE ? 1 : this.expected(after[d]!, now);
       if (now !== DONE && now !== length) c = Math.max(c, this.known(after[d]!, now));
@@ -150,8 +169,8 @@ export class Road {
       return n ? length : DONE;
     }
     if (count(before, last) > 1) return DONE;
-    while (length < LONGEST) {
-      const v = wanted(length), more = count(b, v);
+    while (length < this.longest) {
+      const v = wanted(this.goal, length), more = count(b, v);
       if (!more) break;
       if (length > 1) {
         for (let k = 0; k < 16; k++) if (b[k] === v) b[k] = 255;
@@ -170,7 +189,7 @@ export class Road {
 
   /** the chance over every tile that can come */
   private expected(b: Uint8Array, length: number): number {
-    const { next, nextAfter } = this;
+    const { next, nextAfter } = this, last = lastCode(length), isLongest = length === this.longest;
     let sum = 0, empty = 0;
     next.set(b);
     for (let k = 0; k < 16; k++) {
@@ -180,7 +199,7 @@ export class Road {
         let top = 0;
         next[k] = tile;
         for (let d = 0; d < 4 && top < 1; d++) {
-          if (!slide(next, d, nextAfter, length)) continue;
+          if (!slide(next, d, nextAfter, last, isLongest)) continue;
           const now = this.settle(next, nextAfter, length), left = this.left;
           let c = 1;
           if (now !== DONE) {
@@ -198,7 +217,7 @@ export class Road {
 
   /** what the network says about a board */
   private worth(b: Uint8Array, length: number): number {
-    const { digits } = this, weights = this.weights[length]!, n = base(length), few = small(length), codes = n - few;
+    const { digits, goal } = this, weights = this.weights[length]!, n = base(goal, length), few = small(goal, length), codes = n - few;
     const tab = n ** 6, smallTab = n ** 4, smallAt = tab * LARGE.length;
     for (let k = 0; k < 16; k++) digits[k] = b[k]! >= 16 - codes ? n - 16 + b[k]! : Math.min(b[k]!, few - 1);
     let sum = 0;
@@ -208,12 +227,12 @@ export class Road {
     for (let p = 0, c = 0; p < SMALL.length; p++)
       for (let turn = 0; turn < 8; turn++, c += 4)
         sum += weights[smallAt + p * smallTab + ((digits[SMALL_CELLS[c]!]! * n + digits[SMALL_CELLS[c + 1]!]!) * n + digits[SMALL_CELLS[c + 2]!]!) * n + digits[SMALL_CELLS[c + 3]!]!]!;
-    return this.scale[length]! / (1 + Math.exp(-sum * FINE));
+    return this.scale[length]! / (1 + Math.exp(-this.rest[length]! - sum * FINE));
   }
 
   /** The tables' chance for a board whose chain has just got to six tiles, or -1. It is the least that it is worth. */
   private known(b: Uint8Array, length: number): number {
-    const table = length === 6 && this.tables.find((table) => table.T === GOAL - 6);
+    const table = length === 6 && this.tables.find((table) => table.T === this.goal - 6);
     let best = -1;
     if (!table) return best;
     for (let turn = 0; turn < 8; turn++) {

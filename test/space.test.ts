@@ -2,7 +2,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,9 +11,10 @@ import { gunzipSync } from "node:zlib";
 import vm from "node:vm";
 import { move as moveInCore } from "../src/core/board.ts";
 import { Table } from "../space/endgame.ts";
-import { PIECES } from "../space/network.ts";
+import { type Part, turned } from "../space/network.ts";
 import { Player, largest, move } from "../space/player.ts";
-import { FROM, GOAL, LONGEST, ROAD_PIECES, Road, roadSize } from "../space/road.ts";
+import { FIRST, Road, longest, stageSize } from "../space/road.ts";
+import { writePieces } from "../space/squeeze.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const original = process.env.ORIGINAL_2048 ?? join(homedir(), "trainer-2048", "official");
@@ -121,31 +123,113 @@ test("the player makes the move that the tables like best, in every turn of the 
   }
 });
 
+const pack = (file: string, folder: string) => execFileSync(process.execPath, ["--experimental-strip-types", "--no-warnings", join(root, "space", "pack.ts"), file, folder]);
+const joined = (folder: string, name: string, pieces: number) => gunzipSync(Buffer.concat(Array.from({ length: pieces }, (_, i) => readFileSync(join(folder, `${name}-${i}.bin`)))));
+
 /** gives a player the network that pack.ts put in a folder */
 function read(player: Player, folder: string) {
-  const unzipped = (name: string, pieces: number) => new Uint8Array(gunzipSync(Buffer.concat(Array.from({ length: pieces }, (_, i) => readFileSync(join(folder, `${name}-${i}.bin`)))))).buffer;
-  PIECES.forEach((n, s) => player.network.add(unzipped(`network-${s}`, n)));
-  if (existsSync(join(folder, "road-0.bin"))) player.road = new Road(unzipped("road", ROAD_PIECES));
+  const parts: Part[] = JSON.parse(readFileSync(join(folder, "network.json"), "utf8"));
+  parts.forEach(({ pieces, goal }, p) => {
+    const data = new Uint8Array(joined(folder, `network-${p}`, pieces)).buffer;
+    if (goal) player.roads[goal] = new Road(data);
+    else player.network.add(data);
+  });
 }
 
-let packedNothing = "";
-/** the files of a network that has learned nothing */
-function nothing(): string {
-  if (packedNothing) return packedNothing;
-  const head = Buffer.alloc(76, 0);
-  head.writeBigUInt64LE(0x3154454e38343032n, 0);
+type RoadInFile = { goal: number; from?: number; rest?: number; weights?: [number, number][] };
+/** A file as in native/net.h, with a network that knows nothing but some weights of its roads, in 1/2048. `null`: one from before the roads. */
+function networkFile(name: string, roads: RoadInFile[] | null): string {
+  const head = Buffer.alloc(76), parts = [head], end = Buffer.alloc(4, 0xff);
+  head.write(roads ? "2048NET2" : "2048NET1", "latin1");
   [0, 12, 13, 14, 15].forEach((from, i) => head.writeInt32LE(from, 12 + 4 * i));
-  head.writeUInt32LE(0xffffffff, 72);
-  writeFileSync(join(work, "nothing.net"), head);
-  // and the one for the road to a 32768, whose chances are all half of 0.02
-  const road = Buffer.alloc(68, 0);
-  [0x32414f52, GOAL, 0, 1].forEach((n, i) => road.writeUInt32LE(n, 4 * i));
-  for (let w = 1; w <= LONGEST; w++) road.writeUInt32LE(road.readUInt32LE(8) + roadSize(w), 8);
-  for (let w = 0; w < 13; w++) road.writeFloatLE(0.02, 16 + 4 * w);
-  writeFileSync(join(work, "nothing.road"), road);
-  for (const [script, file] of [["pack.ts", "nothing.net"], ["pack-road.ts", "nothing.road"]] as const) execFileSync(process.execPath, ["--experimental-strip-types", "--no-warnings", join(root, "space", script), join(work, file), join(work, "nothing")]);
-  return (packedNothing = join(work, "nothing"));
+  end.copy(head, 72);
+  if (roads) parts.push(Buffer.from(Uint32Array.of(roads.length).buffer));
+  for (const { goal, from = FIRST, rest = 0, weights = [] } of roads ?? []) {
+    const road = Buffer.alloc(116);
+    [goal, FIRST, from, 0].forEach((n, i) => road.writeInt32LE(n, 4 * i));
+    for (let w = FIRST; w <= longest(goal); w++) road.writeUInt32LE(road.readUInt32LE(12) + stageSize(goal, w), 12);
+    for (let w = 0; w < 12; w++) {
+      road.writeFloatLE(0.02, 16 + 4 * w); // the best chance that a board can have
+      road.writeFloatLE(rest, 64 + 4 * w);
+    }
+    road.writeFloatLE(0.6, 112);
+    parts.push(road);
+    for (const [cell, steps] of weights) {
+      const block = Buffer.alloc(4 + 512 + 4), at = cell % 4096;
+      block.writeUInt32LE(Math.floor(cell / 4096), 0);
+      block[4 + (at >> 3)] = 1 << (at & 7);
+      block.writeInt16LE(steps, 516);
+      parts.push(block);
+    }
+    parts.push(end);
+  }
+  writeFileSync(join(work, name), Buffer.concat([...parts, Buffer.alloc(8)]));
+  return join(work, name);
 }
+
+const packed = new Map<string, string>();
+/** the packed parts of a network that has learned nothing, with these roads */
+function nothing(goals: number[] | null = [15, 16]): string {
+  const name = `nothing-${goals}`;
+  if (!packed.has(name)) {
+    const folder = join(work, name);
+    pack(networkFile(`${name}.net`, goals && goals.map((goal) => ({ goal }))), folder);
+    // in two pieces each: the parts of a real network are that large
+    const parts: Part[] = JSON.parse(readFileSync(join(folder, "network.json"), "utf8"));
+    parts.forEach((part, p) => {
+      const data = readFileSync(join(folder, `network-${p}-0.bin`));
+      assert.equal(part.pieces, 1);
+      part.pieces = 2;
+      [data.subarray(0, 40), data.subarray(40)].forEach((piece, i) => writeFileSync(join(folder, `network-${p}-${i}.bin`), piece));
+    });
+    writeFileSync(join(folder, "network.json"), JSON.stringify(parts));
+    packed.set(name, folder);
+  }
+  return packed.get(name)!;
+}
+
+test("no file of the packed network is too large to upload, and together they are the whole of it", () => {
+  const data = randomBytes(21e6), { pieces, bytes } = writePieces(work, "large", data);
+  const sizes = Array.from({ length: pieces }, (_, i) => statSync(join(work, `large-${i}.bin`)).size);
+  assert.ok(pieces === 3 && sizes.every((size) => size > 0 && size <= 10e6), sizes.join());
+  assert.equal(sizes.reduce((sum, size) => sum + size), bytes);
+  assert.ok(joined(work, "large", pieces).equals(data));
+});
+
+test("a road counts its weights as in the file, also those that nobody has learned", () => {
+  const chance = (x: number) => 0.02 / (1 + Math.exp(-x));
+  // the road to a 1024 has only one length of the chain: a 512, 256, 128 and 64
+  const board = Uint8Array.from([9, 8, 7, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+  const player = (road: RoadInFile) => {
+    const folder = join(work, `road-${JSON.stringify(road).replace(/\W+/g, "-")}`), one = new Player();
+    pack(networkFile("road.net", [road]), folder);
+    read(one, folder);
+    return one;
+  };
+  const near = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-7, `${a}, not ${b}`);
+  // 0.01 is 20.48 steps of 1/2048, and the player in C rounds that. There are 104 of them
+  for (const [rest, steps] of [[0, 0], [0.01, 20], [-0.3, -614]] as const) {
+    const road = player({ goal: 10, rest }).roads[10]!;
+    assert.ok(road.choose(board, []) >= 0);
+    near(road.chance, chance((104 * steps) / 2048));
+  }
+  // the first weight of all is for six empty cells in the shape of the first pattern
+  const coded = Uint8Array.from([15, 15, 14, 13, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  const places = [0, 1, 2, 3, 4, 5, 6, 7].filter((turn) => [0, 1, 2, 3, 4, 5].every((k) => !coded[turned(k, turn)])).length;
+  assert.ok(places > 0);
+  for (const steps of [20 + 80, 20 - 8 * 300]) {
+    const road = player({ goal: 10, rest: 0.01, weights: [[0, steps]] }).roads[10] as unknown as { worth(b: Uint8Array, length: number): number };
+    near(road.worth(coded, 4), chance(((104 - places) * 20 + places * steps) / 2048));
+  }
+
+  // a road whose first stage hasn't started yet leaves those boards to the rest of the network
+  const late = player({ goal: 11, from: 5 }), starts = Uint8Array.from([10, 9, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+  assert.equal(late.roads[11]!.choose(starts, []), -1);
+  assert.ok(late.choose(starts) >= 0);
+  starts[7] = 6;
+  assert.ok(late.roads[11]!.choose(starts, []) >= 0);
+  near(late.roads[11]!.chance, chance(0));
+});
 
 /** The page's own scripts with only as much of a browser around them as they use. `frame` draws one picture. */
 function open(page: string, download: (file: string) => Response, { fine = true, memory = 8 as number | undefined, note = null as string | null } = {}) {
@@ -193,6 +277,7 @@ test("the bot plays the original on the web page, and the visitor can take over"
   const page = join(work, "page");
   execFileSync(process.execPath, [join(root, "space", "make-page.mjs"), original, nothing(), page]);
   const html = readFileSync(join(page, "index.html"), "utf8");
+  assert.match(html, /It downloads \d+ MB to start with, and \d+ MB more once the tiles get large\. If it makes a 32768, that takes another \d+ MB\. On a computer/);
   for (const [, file] of html.matchAll(/(?:src|href)="(?!http)([^"]+)"/g)) assert.ok(existsSync(join(page, file!)), file);
   for (const file of ["js/game_manager.js", "js/grid.js", "js/tile.js", "style/main.css"]) assert.deepEqual(readFileSync(join(page, file)), readFileSync(join(original, file)), file);
 
@@ -272,19 +357,31 @@ test("the bot plays the original on the web page, and the visitor can take over"
   visitor.parts["bot-button"]!.on.click!();
   await until("carrying on", () => visitor.moves() >= moves + 200);
 
-  // on the way to a 32768 the bot needs the network for that. It is loaded once
+  // on the way to a 32768 the bot needs the part of the network for that. It is loaded once
   const put = (who: typeof visitor, tiles: number[]) => tiles.forEach((tile, k) => {
     const at = { x: k & 3, y: k >> 2 };
     who.game.grid.cells[at.x][at.y] = tile ? vm.runInContext(`new Tile({ x: ${at.x}, y: ${at.y} }, ${2 ** tile})`, who.context) : null;
   });
-  const nearly = [14, 13, 12, 11, 10, 9, 8, 7, 1, 2, 0, 0, 0, 0, 0, 0];
-  const roads = () => visitor.asked.filter((file) => file === "/bot/road-0.bin").length;
+  const nearly = [14, 13, 12, 11, 10, 9, 8, 7, 1, 2, 0, 0, 0, 0, 0, 0], nearly65536 = [15, 14, 13, 12, 11, 10, 9, 8, 1, 2, 0, 0, 0, 0, 0, 0];
+  /** how often the parts for the roads to a 32768 and a 65536 have been downloaded */
+  const roads = (who = visitor) => [3, 4].map((p) => who.asked.filter((file) => file === `/bot/network-${p}-0.bin`).length);
+  const playFrom = async (tiles: number[]) => {
+    await until("a new game", () => !visitor.game.over);
+    put(visitor, tiles);
+    const stopped = visitor.moves();
+    await until("playing on", () => visitor.moves() > stopped + 5);
+  };
   await until("a new game", () => !visitor.game.over);
-  assert.equal(roads(), 0);
-  put(visitor, nearly);
-  const stopped = visitor.moves();
-  await until("playing on", () => visitor.moves() > stopped + 5);
-  assert.equal(roads(), 1);
+  assert.deepEqual(roads(), [0, 0]);
+  await playFrom(nearly);
+  assert.deepEqual(roads(), [1, 0]);
+  // the one to a 65536 only once there is a 32768. Both of them at once would take too much memory, but going back to the
+  // first one takes no download
+  await playFrom(nearly65536);
+  assert.deepEqual(roads(), [1, 1]);
+  await playFrom(nearly);
+  await playFrom(nearly65536);
+  assert.deepEqual(roads(), [1, 1]);
 
   // meanwhile the page says how far the table is, and then plays with it
   visitor.makers[9]!.onmessage({ data: { share: 0.43 } });
@@ -297,71 +394,115 @@ test("the bot plays the original on the web page, and the visitor can take over"
   await until("playing on with the table", () => visitor.moves() > before + 5);
 
   // a phone, a computer with little memory, and one where the page crashed the last time play without the table. And if
-  // the network for the road can't be loaded, the bot plays without that too
-  for (const kind of [{ fine: false, memory: undefined }, { memory: 4 }, { note: "making" }]) {
-    const other = open(page, (file) => (/road/.test(file) ? new Response("", { status: 404 }) : new Response(readFileSync(file))), kind);
-    put(other, nearly);
+  // the part for the road can't be loaded, the bot plays without that too
+  const start = async (page: string, tiles: number[], kind: Parameters<typeof open>[2], download = (file: string) => new Response(readFileSync(file))) => {
+    const other = open(page, download, kind);
+    put(other, tiles);
     for (const end = Date.now() + 30_000; other.moves() < 3 && Date.now() < end; await new Promise((done) => setImmediate(done))) other.frame();
     assert.ok(other.moves() >= 3, other.parts["bot-line"]!.textContent);
     assert.deepEqual(other.workers, ["bot/worker.js"], JSON.stringify(kind));
-    assert.equal(other.asked.filter((file) => file === "/bot/road-0.bin").length, 1);
+    return roads(other);
+  };
+  for (const kind of [{ fine: false, memory: undefined }, { memory: 4 }, { note: "making" }])
+    assert.deepEqual(await start(page, nearly, kind, (file) => (/network-3/.test(file) ? new Response("", { status: 404 }) : new Response(readFileSync(file)))), [1, 0]);
+
+  // a page from a network without a road to a 65536, or from one without any, never asks for what isn't there
+  for (const [goals, downloaded] of [[[15], [1, 0]], [null, [0, 0]]] as const) {
+    const less = join(work, `page-${goals}`), phone = { fine: false };
+    execFileSync(process.execPath, [join(root, "space", "make-page.mjs"), original, nothing(goals && [...goals]), less]);
+    assert.doesNotMatch(readFileSync(join(less, "index.html"), "utf8"), /If it makes a 32768/);
+    assert.deepEqual(await start(less, nearly, phone), downloaded);
+    assert.deepEqual(await start(less, nearly65536, phone), [0, 0]);
   }
 });
 
 const native = process.arch === "arm64" && process.platform === "linux" && spawnSync("gcc", ["--version"]).status === 0;
-test("the small network makes the same moves as the program in C", { skip: native ? false : "needs 64-bit Arm Linux and gcc" }, async () => {
+test("the small network makes the same moves as the program in C", { skip: native ? false : "needs 64-bit Arm Linux and gcc" }, async (t) => {
   const compile = (name: string) => {
     execFileSync("gcc", ["-O3", "-mcpu=native", "-fno-strict-aliasing", "-Wall", "-Wextra", "-Werror", "-o", join(work, name), join(root, "native", `${name}.c`), "-lpthread", "-lm"]);
     return join(work, name);
   };
   // a network that has practised for a few seconds, with its weights rounded as pack.ts does. In C, one of
   // exactly 0 would be one that nobody has learned.
-  const trainer = spawn(compile("train"), ["--dir", join(work, "data"), "--status", join(work, "status.json"), "--threads", "2", "--round", "0.5", "--test-games", "40", "--max-temp", "200"], { stdio: "ignore" });
-  await new Promise((done) => (trainer.on("exit", done), setTimeout(() => trainer.kill("SIGTERM"), 8_000)));
-  const net = join(work, "data", "best.net"), file = readFileSync(net);
-  let at = 72 + file.readInt32LE(36) * 112, learned = 0;
-  while (file.readUInt32LE(at) !== 0xffffffff) {
-    const which = file.subarray(at + 4, at + 4 + 512);
-    at += 4 + 512;
-    for (let i = 0; i < 4096; i++) if ((which[i >> 3]! >> (i & 7)) & 1) file.writeFloatLE(Math.round(file.readFloatLE(at) / 8) * 8 || 0.001, at), (at += 6), learned++;
+  const trainer = spawn(compile("train"), ["--dir", join(work, "data"), "--status", join(work, "status.json"), "--roads", "10,11", "--head-start", "0.2", "--tables", "0", "--round", "3", "--test-games", "200", "--threads", "2", "--max-temp", "200"]);
+  const ended = new Promise((done) => trainer.on("exit", done));
+  let said = "";
+  trainer.stdout.on("data", (text) => (said += text));
+  // until both roads have learned from their first stage on
+  const both = () => [1024, 2048].every((goal) => new RegExp(`road to a ${goal}: [\\d.]+% get there`).test(said));
+  for (const end = Date.now() + 120_000; !both() && Date.now() < end; ) await new Promise((done) => setTimeout(done, 100));
+  trainer.kill("SIGTERM");
+  await ended;
+  assert.ok(both(), said);
+  const net = join(work, "data", "latest.net"), file = readFileSync(net);
+  let at = 72 + file.readInt32LE(36) * 112;
+  /** goes through a list of learned weights: `round` gets each one's number and place in the file. Returns how many there are. */
+  const eachWeight = (size: number, round: (cell: number) => void): number => {
+    let learned = 0;
+    for (let block; (block = file.readUInt32LE(at)) !== 0xffffffff; ) {
+      const which = file.subarray(at + 4, at + 4 + 512);
+      at += 4 + 512;
+      for (let i = 0; i < 4096; i++) if ((which[i >> 3]! >> (i & 7)) & 1) round(block * 4096 + i), (at += size), learned++;
+    }
+    at += 4;
+    return learned;
+  };
+  assert.ok(eachWeight(6, () => file.writeFloatLE(Math.round(file.readFloatLE(at) / 8) * 8 || 0.001, at)) > 10_000);
+  assert.equal(file.readUInt32LE(at), 2);
+  at += 4;
+  for (const goal of [10, 11]) {
+    assert.deepEqual([0, 8].map((from) => file.readInt32LE(at + from)), [goal, FIRST]);
+    // what an unlearned weight counts as, for each length of the chain, and where the weights of each start
+    const rest = at + 64, starts = [0];
+    for (let w = FIRST; w <= longest(goal); w++) starts.push(starts.at(-1)! + stageSize(goal, w));
+    at += 116;
+    const learned = eachWeight(4, (cell) => {
+      const steps = Math.round(file.readFloatLE(rest + 4 * (FIRST + starts.findLastIndex((start) => start <= cell))) * 2048);
+      file.writeInt16LE(steps + 8 * Math.round((file.readInt16LE(at) - steps) / 8), at);
+    });
+    assert.ok(learned > 10_000, `${learned} on the road to a ${2 ** goal}`);
   }
-  assert.ok(learned > 10_000);
+  assert.equal(at, file.length - 8);
   // the checksum at the end, as in native/net.h
   let sum = 0n;
   const u64 = (n: bigint) => BigInt.asUintN(64, n);
-  for (let from = 0, end = at + 4; from < end; from += 1 << 22) {
+  for (let from = 0, end = file.length - 8; from < end; from += 1 << 22) {
     const to = Math.min(from + (1 << 22), end);
     let i = from;
     for (; i + 8 <= to; i += 8) (sum = u64((sum ^ file.readBigUInt64LE(i)) * 0x9e3779b97f4a7c15n)), (sum ^= sum >> 32n);
     for (; i < to; i++) sum = u64((sum ^ BigInt(file[i]!)) * 0x100000001b3n);
   }
-  file.writeBigUInt64LE(sum, at + 4);
+  file.writeBigUInt64LE(sum, file.length - 8);
   writeFileSync(net, file);
-  execFileSync(process.execPath, ["--experimental-strip-types", "--no-warnings", join(root, "space", "pack.ts"), net, join(work, "small")]);
-  // and one for the road to a 32768, which starts from what the first one knows
-  const road = join(work, "32768.road"), roadStarts = join(work, "road.txt");
-  writeFileSync(roadStarts, Array.from({ length: 400 }, (_, i) => `edcb${"0".repeat(i % 7)}1${"0".repeat(i % 5)}`.padEnd(16, "0")).join("\n") + "\n");
-  execFileSync(compile("chain"), [road, "--goal", "15", "--starts", roadStarts, "--from", String(FROM), "--tables", "0", "--teacher", net, "--minutes", "0.3", "--every", "8", "--head-start", "0.2"]);
-  execFileSync(process.execPath, ["--experimental-strip-types", "--no-warnings", join(root, "space", "pack-road.ts"), road, join(work, "small")]);
+  pack(net, join(work, "small"));
   const player = new Player();
   read(player, join(work, "small"));
 
-  let same = 0, all = 0, top = 0, along = 0;
-  const bot = compile("bot");
-  for (const start of ["", "1".padStart(16, "0"), "dcb9000000000012", "edca100000000000", "edcb000000000100", "bcde010000000000", "e000d000c0001b00"]) {
-    const starts = join(work, "start.txt");
-    writeFileSync(starts, start + "\n");
-    const { stderr } = spawnSync(bot, [net, "--road", road, "--games", "1", "--tables", "0", ...(start ? ["--start", starts] : [])], { encoding: "utf8", env: { ...process.env, TRACE: "1" }, maxBuffer: 1 << 28 });
-    // every line has a move and the board after it, bottom right first
-    const lines = [...stderr.matchAll(/^ *\d+ ([urdl]) .*?([0-9a-g]{16})$/gm)];
-    for (let i = 1; i < lines.length; i++) {
-      const board = Uint8Array.from({ length: 16 }, (_, k) => parseInt(lines[i - 1]![2]![15 - k]!, 17));
-      top = Math.max(top, largest(board));
-      all++;
-      along += +(largest(board) === 14 && player.road!.choose(board, []) >= 0);
-      same += +("urdl"[player.choose(board)] === lines[i]![1]);
-    }
+  let same = 0, all = 0, top = 0;
+  const along: Record<number, { all: number; same: number }> = { 10: { all: 0, same: 0 }, 11: { all: 0, same: 0 } };
+  // games from an empty board, from large tiles, and several from where the two roads begin
+  const games = ["", "", "1".padStart(16, "0"), "dcb9000000000012", "edca100000000000", "edcb000000000100", "bcde010000000000", "e000d000c0001b00"];
+  for (let n = 0; n < 4; n++) games.push("9876000000000012", "6789000000000100", "a987000000000100", "789a010000000000");
+  const plan = games.map((board, i) => {
+    writeFileSync(join(work, `start-${i}.txt`), board + "\n");
+    return `--games 1 --seed ${i + 1}${board && ` --start ${join(work, `start-${i}.txt`)}`}\n`;
+  });
+  writeFileSync(join(work, "plan.txt"), plan.join(""));
+  const { stderr } = spawnSync(compile("bot"), [net, "--plan", join(work, "plan.txt"), "--tables", "0", "--threads", "1"], { encoding: "utf8", env: { ...process.env, TRACE: "1" }, maxBuffer: 1 << 28 });
+  // every line has which move of the game it is, the move, and the board after it, bottom right first
+  const lines = [...stderr.matchAll(/^ *(\d+) ([urdl]) .*?([0-9a-g]{16})$/gm)];
+  assert.equal(lines.filter(([, n]) => n === "1").length, games.length);
+  for (let i = 1; i < lines.length; i++) {
+    if (lines[i]![1] === "1") continue;
+    const board = Uint8Array.from({ length: 16 }, (_, k) => parseInt(lines[i - 1]![3]![15 - k]!, 17));
+    top = Math.max(top, largest(board));
+    all++;
+    const goal = largest(board) + 1, agree = +("urdl"[player.choose(board)] === lines[i]![2]);
+    if (player.roads[goal] && player.roads[goal].choose(board, []) >= 0) along[goal]!.all++, (along[goal]!.same += agree);
+    same += agree;
   }
-  assert.ok(all > 300 && top >= 14 && along > 100, `${all} moves, up to ${2 ** top}, ${along} on the road to a 32768`);
-  assert.ok(same / all > 0.99, `${same} of ${all}`);
+  const result = `${same} of ${all} moves, up to a ${2 ** top}, and on the roads ${JSON.stringify(along)}`;
+  t.diagnostic(result);
+  assert.ok(all > 300 && top >= 14 && same / all > 0.99, result);
+  for (const road of Object.values(along)) assert.ok(road.all > 100 && road.same / road.all > 0.99, result);
 });

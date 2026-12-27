@@ -1,18 +1,18 @@
 /**
- * The bot, as in native/bot.c, for a web page: the endgame tables where they know a board, the network for the road to
- * a 32768 once it is on its way there (road.ts), and otherwise the general network, looking at every tile that can come
- * next.
+ * The bot, as in native/bot.c, for a web page: the endgame tables where they know a board, the part of the network for the
+ * road to a 32768 or a 65536 once it is on its way there (road.ts), and otherwise the rest of the network, looking at
+ * every tile that can come next.
  *
  * A board is 16 numbers from the top left on: 0 is empty, 1 is a 2, 16 is a 65536. Moves are 0 up, 1 right, 2 down and
  * 3 left.
  */
 import { Table } from "./endgame.ts";
 import { Network, turned } from "./network.ts";
-import { GOAL, type Road } from "./road.ts";
+import type { Road } from "./road.ts";
 
 const HALVE_FROM = 14; // a 16384
 const FOLLOW = 0.1; // the least chance at which the tables' move is worth making
-const OPTIMISM = 0.7; // what the network for the road to a 32768 hopes for, against what the tables know
+const OPTIMISM = 0.7; // what a road's part of the network hopes for, against what the tables know
 const WON = 1e9; // a second 65536 beside the first
 
 /** the cells of every row and column, in the order in which their tiles arrive, for each move */
@@ -78,8 +78,8 @@ const boards = (n: number) => Array.from({ length: n }, () => new Uint8Array(16)
 export class Player {
   readonly network = new Network();
   readonly tables: Table[] = [];
-  /** the network for the road to a 32768, once it is there */
-  road: Road | undefined;
+  /** the roads that are there, by their goal: 15 is a 32768 */
+  readonly roads: Partial<Record<number, Road>> = {};
   /** did the last move come from a table? */
   byTable = false;
 
@@ -90,16 +90,6 @@ export class Player {
   private readonly nextAfter = new Uint8Array(16);
   private readonly small = new Uint8Array(16);
   private readonly smallAfter = new Uint8Array(16);
-
-  /** How much of what the bot has learned is there: the network's three sets, and then the one for the road. */
-  get parts(): number {
-    return this.network.sets + (this.road ? 1 : 0);
-  }
-  /** How many of these parts it takes for a board, and for those that the next two moves can lead to. */
-  static partsFor(b: Uint8Array): number {
-    const top = largest(b);
-    return top < 10 ? 1 : top < 11 ? 2 : top === GOAL - 1 ? 4 : 3;
-  }
 
   /** The move for a board, or -1 if there is none. */
   choose(b: Uint8Array): number {
@@ -115,8 +105,8 @@ export class Player {
       for (let d = 0; d < 4; d++) if (points[d]! >= 0 && (best < 0 || points[d]! > points[best]!)) best = d;
       return best;
     }
-    const along = this.road && largest(b) === GOAL - 1 ? this.road.choose(b, this.tables) : -1;
-    const known = this.tableMove(b, wall, along < 0 ? FOLLOW : Math.max(OPTIMISM * this.road!.chance, Number.MIN_VALUE));
+    const road = this.roads[largest(b) + 1], along = road?.choose(b, this.tables) ?? -1;
+    const known = this.tableMove(b, wall, along < 0 ? FOLLOW : Math.max(OPTIMISM * road!.chance, Number.MIN_VALUE));
     if (known >= 0) {
       this.byTable = true;
       return known;

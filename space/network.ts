@@ -14,8 +14,14 @@ export const SETS = [
   { from: 12, base: 13 },
   { from: 13, base: 14 },
 ];
-/** how many files the weights of each set come in */
-export const PIECES = [2, 2, 3];
+/** What network.json says about a part of the packed network: the sets one by one, and then the roads (road.ts). */
+export type Part = {
+  /** how many files it comes in */
+  pieces: number;
+  bytes: number;
+  /** the tile that a road leads to: 15 is a 32768 */
+  goal?: number;
+};
 /** the weights are whole numbers of this */
 export const STEP = 8;
 
@@ -36,6 +42,8 @@ export const SMALL = [
   [1, 2, 5, 6],
   [5, 6, 9, 10],
 ];
+/** how many weights add up to a board's value */
+export const LOOKUPS = 8 * (LARGE.length + SMALL.length);
 export const SMALL_AT = SMALL.length << 16; // how many weights the small patterns of a set have
 export const setSize = (s: number): number => SETS[s]!.base ** 6 * LARGE.length;
 

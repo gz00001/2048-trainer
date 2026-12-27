@@ -62,6 +62,25 @@ test("a kept game can be checked through a link to this folder", { skip: process
   assert.equal(spawnSync(process.execPath, [join(through, "official", "video.ts")]).status, 2, "it says how it is used");
 });
 
+test("the player gets its network, and is told about its endgame tables", () => {
+  // a player that only writes down what it is asked for
+  const game = join(work, "game"), player = join(work, "player.mjs"), asked = join(work, "asked.json");
+  mkdirSync(game, { recursive: true });
+  writeFileSync(join(game, "index.html"), "");
+  writeFileSync(player, `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(asked)}, JSON.stringify(process.argv.slice(1)));`);
+  const options = (...more: string[]) => {
+    const run = spawnSync(process.execPath, [join(root, "official", "play.ts"), game, "--bot", process.execPath, "--net", player, "--keep", join(work, "nothing"), "--work", work, ...more], { encoding: "utf8", timeout: 20_000 });
+    assert.equal(run.status, 1, run.stderr);
+    assert.match(run.stderr, /the player has stopped/);
+    const [net, socket, , ...rest] = JSON.parse(readFileSync(asked, "utf8"));
+    assert.deepEqual([net, socket], [player, "--socket"]);
+    return rest;
+  };
+  assert.deepEqual(options(), [], "it knows itself how large its tables are");
+  assert.deepEqual(options("--tables", "0"), ["--tables", "0"]);
+  assert.deepEqual(options("--tables", "3.6", "--keep-tables", "tables.bin"), ["--tables", "3.6", "--keep-tables", "tables.bin"]);
+});
+
 /** Makes a video of a kept game and looks at some of its pictures: do they show the board of that moment? */
 function checkVideo(dir: string) {
   if (spawnSync("ffmpeg", ["-version"]).status !== 0) return;
@@ -176,7 +195,7 @@ test("a video draws every tile and every score as the page does", { skip: firefo
 
 test("plays the original in Firefox until the goal, and keeps the game", { skip: firefox ? false : "needs 64-bit Arm Linux, gcc, the original and Firefox" }, async () => {
   // a network that has practised for a few seconds is good enough for a 4096
-  const net = join(work, "data", "best.net"), trainer = spawn(build("train"), ["--dir", join(work, "data"), "--status", join(work, "status.json"), "--threads", "2", "--round", "0.5", "--test-games", "40", "--max-temp", "200"], { stdio: "ignore" });
+  const net = join(work, "data", "best.net"), trainer = spawn(build("train"), ["--dir", join(work, "data"), "--status", join(work, "status.json"), "--threads", "2", "--round", "0.5", "--test-games", "40", "--tables", "0", "--max-temp", "200"], { stdio: "ignore" });
   await new Promise((done) => (trainer.on("exit", done), setTimeout(() => trainer.kill("SIGTERM"), 12_000)));
   const bot = build("bot"), kept = join(work, "games"), files = () => execFileSync("git", ["-C", original, "status", "--short"], { encoding: "utf8" });
   const player = spawn(process.execPath, [join(root, "official", "play.ts"), original, "--bot", bot, "--net", net, "--tables", "0", "--keep", kept, "--milestone", "2048", "--goal", "4096", "--windows", "1", "--port", "0", "--work", work]);

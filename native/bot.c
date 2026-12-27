@@ -8,12 +8,10 @@
  *
  * --tables   how many GB the endgame tables may take (default 3.6, which holds all of them; 0 is none)
  * --keep-tables  the file to keep them in: making them takes a quarter of an hour, reading them a minute
- * --road     a network of chain.c for the road to one big tile; once for each of them
- * --road-look  how many tiles to look ahead with those (default 1)
  * --threads  how many processor cores to use (default 4)
- * --look     how many tiles to look ahead (default 1)
+ * --look     how many tiles to look ahead (default 1), and --road-look on the road to a 32768 or a 65536 (default 1)
  * and with --games:
- * --seed     which games (default 1)
+ * --seed     which games (default 1; 0 is the trainer's test games)
  * --start FILE              start from the boards in FILE, one a line, instead of an empty board
  * --until N                 stop a game once its tiles add up to N or more (below 32: once it has a tile of 2^N)
  * --keep-at N,... --pool P  add each game's board to P-N.txt when its tiles first add up to N or more (below 32, the
@@ -104,6 +102,16 @@ static void new_tile(uint8_t *b, u64 *rng)
     if (n)
         b[empty[(z >> 32) * n >> 32]] = (u32)z < FOURS ? 2 : 1;
 }
+/* the same in the trainer's test games */
+static void new_test_tile(uint8_t *b, u32 *s)
+{
+    int empty[16], n = 0;
+    for (int k = 0; k < 16; k++)
+        if (!b[k])
+            empty[n++] = k;
+    int k = next_random(s) / 4294967296.0 * n;
+    b[empty[k]] = next_random(s) < FOURS ? 2 : 1;
+}
 static const char DIGITS[] = "0123456789abcdefghijklmnopqrstuv";
 static bool read_board(const char *text, uint8_t *b)
 {
@@ -136,30 +144,7 @@ static inline bool allowed(u64 after, int reward, wall_t wall)
     return reward >= 0 && (wall.cell < 0 || cell_of(after, wall.cell) == wall.label);
 }
 
-/* 32768 16384 2048 looks like 16384 8192 2048, and like 8192 4096 2048: halving all tiles above a gap changes nothing
- * about which of them can be merged now. The network has practised most with an 8192, so from a 16384 on it gets to see
- * the board halved as often as that takes. Every round of the game, to 32768, 49152, 57344 and so on, then looks like
- * the one it knows best. */
-#define HALVE_FROM 14
-static u64 halved_fast(u64 b)
-{
-    for (int top; (top = max_tile(b)) >= HALVE_FROM;) {
-        u32 there = 0;
-        int gap = top - 1;
-        for (int k = 0; k < 64; k += 4)
-            there |= 1u << (b >> k & 15);
-        while (gap && there >> gap & 1)
-            gap--;
-        if (!gap)
-            break;
-        for (int k = 0; k < 64; k += 4)
-            if ((int)(b >> k & 15) > gap)
-                b -= 1ull << k;
-    }
-    return b;
-}
-
-/* the same with a wall, which is a 65536 */
+/* halved_fast() with a wall, which is a 65536 */
 static u64 halved(u64 b, wall_t wall)
 {
     if (wall.cell < 0)
@@ -332,24 +317,14 @@ static bool table_move(u64 b, const u64 after[4], const int reward[4], wall_t wa
     return making > 0;
 }
 
-/* ---- the move of a network for the road to one big tile (chain.h) ---- */
+/* ---- the move on the road to one big tile (chain.h) ---- */
 
-static road_t *roads[18]; /* by their goal */
-
-/* The road that a board is on: to the tile twice as large as its largest. Its chain has to be clean, each tile in it
- * only once: two of the same are about to merge, and the other network can do that. */
 static int road_move(mind_t *m, const uint8_t *cells, float *its_chance)
 {
-    int top = 0, move;
-    bool pair;
+    int length, move;
     u64 b;
-    for (int k = 0; k < 16; k++)
-        top = cells[k] > top ? cells[k] : top;
-    const road_t *R = top < 16 ? roads[top + 1] : NULL;
+    const road_t *R = road_of(cells, &b, &length);
     if (!R)
-        return -1;
-    int length = chain_of(R, cells, &b, &pair);
-    if (pair || length < R->from)
         return -1;
     if (m->road != R->goal) {
         memset(m->road_seen, 0, sizeof *m->road_seen << CHAIN_SEEN);
@@ -491,7 +466,7 @@ static uint8_t (*starts)[16];
 static FILE *pool[16];
 static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_int next_game;
-static int *totals, *tops; /* each game's tiles at the end: their sum, and the largest */
+static int *totals, *tops, *scores; /* each game's tiles at the end: their sum, and the largest. And its points */
 static _Atomic long long played, by_tables;
 
 static bool trace; /* every move of the first game, on stderr */
@@ -502,18 +477,21 @@ static void *play_games(void *arg)
     mind_t m = new_mind();
     for (int g; (g = atomic_fetch_add(&next_game, 1)) < ngames;) {
         u64 rng = which << 40 | (u64)g << 16 | 1;
+        u32 test = mix_seed(20481, 7, g);
         uint8_t b[16] = {0};
-        int n = 0, tabled = 0, kept = 0;
+        int n = 0, tabled = 0, kept = 0, points;
+#define NEW_TILE() (which ? new_tile(b, &rng) : new_test_tile(b, &test))
         if (nstarts)
             memcpy(b, starts[g % nstarts], 16);
         else
-            new_tile(b, &rng), new_tile(b, &rng);
+            NEW_TILE(), NEW_TILE();
         while (largest(b) < 17 && (!until || !reached(b, until))) {
             bool by_table;
             int d = decide(&m, b, &by_table);
-            if (d < 0 || play_move(b, d, b) < 0)
+            if (d < 0 || (points = play_move(b, d, b)) < 0)
                 break;
-            new_tile(b, &rng);
+            NEW_TILE();
+            scores[g] += points;
             n++, tabled += by_table;
             if (trace && !g) {
                 char text[17];
@@ -542,14 +520,18 @@ static void *play_games(void *arg)
 static int measure(void)
 {
     static const int mark[] = {8192, 16384, 24576, 28672, 32768, 40960, 49152, 57344, 61440, 63488, 64512, 65536, 73728, 81920, 90112, 98304, 114688, 122880, 126976, 129024, 130048, 131072};
-    double t = now();
+    double t = now(), average = 0;
     totals = calloc(ngames, sizeof *totals);
     tops = calloc(ngames, sizeof *tops);
+    scores = calloc(ngames, sizeof *scores);
     next_game = 0;
     played = by_tables = 0;
     on_all_cores(play_games);
     t = now() - t;
     printf("%d games in %.0f s, %.0f moves a second, %.0f%% of them by the tables\n", ngames, t, played / t, 100.0 * by_tables / played);
+    for (int g = 0; g < ngames; g++)
+        average += (double)scores[g] / ngames;
+    printf("average %.0f points\n", average);
     if (until) {
         int n = 0;
         for (int g = 0; g < ngames; g++)
@@ -571,6 +553,7 @@ static int measure(void)
     }
     free(totals);
     free(tops);
+    free(scores);
     return 0;
 }
 static int read_starts(const char *path)
@@ -589,8 +572,7 @@ static int read_starts(const char *path)
 }
 
 /* the options of one measurement, or of the whole program; false if one is wrong */
-static const char *net_path, *socket_path, *road_paths[8];
-static int nroads;
+static const char *net_path, *socket_path;
 static double gigabytes = 3.6;
 static const char *tables_path;
 static bool options(int argc, char **argv, bool first)
@@ -610,7 +592,6 @@ static bool options(int argc, char **argv, bool first)
         else if (first && !strcmp(argv[i], "--threads")) threads = atoi(v);
         else if (!strcmp(argv[i], "--games")) ngames = atoi(v);
         else if (!strcmp(argv[i], "--seed")) which = atoi(v);
-        else if (first && !strcmp(argv[i], "--road") && nroads < 8) road_paths[nroads++] = v;
         else if (!strcmp(argv[i], "--road-look")) road_look = atoi(v);
         else if (!strcmp(argv[i], "--look")) look = atoi(v);
         else if (!strcmp(argv[i], "--start")) start = v;
@@ -688,7 +669,7 @@ int main(int argc, char **argv)
     build_rows();
     build_sets(STAGES, NSTAGES);
     tests = calloc(KEEP_TESTS + 1, sizeof *tests);
-    int found = read_net(net_path);
+    int found = read_net(net_path, false);
     if (found < 1) {
         fprintf(stderr, found ? "%s is damaged\n" : "can't read %s\n", net_path);
         return 1;
@@ -701,21 +682,6 @@ int main(int argc, char **argv)
         }
     build_chain_rows();
     known = by_table;
-    for (int i = 0; i < nroads; i++) {
-        u32 head[2] = {0};
-        FILE *f = fopen(road_paths[i], "rb");
-        road_t *R = malloc(sizeof *R);
-        bool ok = f && fread(head, sizeof head, 1, f) == 1 && head[1] >= 13 && head[1] <= 16;
-        if (f)
-            fclose(f);
-        if (ok)
-            build_road(R, head[1], false);
-        if (!ok || read_road(R, road_paths[i]) < 1) {
-            fprintf(stderr, "can't read %s\n", road_paths[i]);
-            return 1;
-        }
-        roads[R->goal] = R;
-    }
     if (gigabytes > 0 && !make_room(gigabytes)) {
         fprintf(stderr, "%.2f GB is too little for the tables, or more than there is\n", gigabytes);
         return 1;

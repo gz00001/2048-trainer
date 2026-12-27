@@ -1,6 +1,6 @@
 /*
  * 2048 in C for a small computer: the board, the pattern network and how it learns.
- * train.c trains with it, play.c plays with it and check.c checks it.
+ * train.c trains with it, bot.c plays with it and check.c checks it.
  *
  * Rules, random numbers, patterns and test games are those of src/core, so scores compare exactly.
  * Made for 64-bit Arm (it uses NEON). Playing works on other 64-bit processors too, only slower; learning doesn't.
@@ -132,6 +132,29 @@ static inline int level(u64 b)
         return 1;
     y &= b << 2;
     return !y ? 2 : y & b << 3 ? 4 : 3;
+}
+
+/* 32768 16384 2048 looks like 16384 8192 2048, and like 8192 4096 2048: halving all tiles above a gap changes nothing
+ * about which of them can be merged now. The network has practised most with an 8192, so from a 16384 on it gets to see
+ * the board halved as often as that takes. Every round of the game, to 32768, 49152, 57344 and so on, then looks like
+ * the one it knows best. */
+#define HALVE_FROM 14
+static inline u64 halved_fast(u64 b)
+{
+    for (int top; (top = max_tile(b)) >= HALVE_FROM;) {
+        u32 there = 0;
+        int gap = top - 1;
+        for (int k = 0; k < 64; k += 4)
+            there |= 1u << (b >> k & 15);
+        while (gap && there >> gap & 1)
+            gap--;
+        if (!gap)
+            break;
+        for (int k = 0; k < 64; k += 4)
+            if ((int)(b >> k & 15) > gap)
+                b -= 1ull << k;
+    }
+    return b;
 }
 
 /* ---- random numbers ---- */

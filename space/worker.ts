@@ -5,68 +5,103 @@
  * endgame table, once tables.ts has worked it out.
  */
 import { Table } from "./endgame.ts";
-import { PIECES } from "./network.ts";
+import type { Part } from "./network.ts";
 import { Player, largest } from "./player.ts";
-import { ROAD_PIECES, Road } from "./road.ts";
+import { FIRST, Road, chainOf } from "./road.ts";
 
 /** What the page sends: the board as 16 digits, 0 for empty, 1 for a 2, g for a 65536. Or a table. */
 type Question = { board: string } | { T: number; places: Uint32Array };
 /** What it gets back: a move, or how the loading goes. */
 type Answer = { board: string; move: number } | { loading: number } | { trouble: "network" | "browser" };
 
+/** network.json: make-page.mjs puts it here. The sets that the bot always plays with come first, then the roads. */
+declare const PARTS: Part[];
+const SETS = PARTS.filter((part) => !part.goal).length, severalRoads = PARTS.length > SETS + 1;
+
 const beside = (file: string) => new URL(file, self.location.href);
 const tell = postMessage as (answer: Answer) => void;
 
 const player = new Player();
 let loading: Promise<void> | undefined, waiting = false;
-let parts = PIECES.length + 1; // the network's, and the one for the road to a 32768
+const failed: number[] = []; // when a part couldn't be loaded
+const zipped: Blob[] = []; // roads that have been downloaded
 
-/** Downloads the next part and unpacks it. */
-const load = (): Promise<void> =>
-  (loading ??= (async () => {
-    const s = player.network.sets, road = s === PIECES.length, name = road ? "road" : `network-${s}`;
-    const answers = await Promise.all(Array.from({ length: road ? ROAD_PIECES : PIECES[s]! }, (_, i) => fetch(beside(`${name}-${i}.bin`))));
-    let size = 0, got = 0;
-    for (const answer of answers) {
-      if (!answer.ok) throw new Error(`the server answered ${answer.status}`);
-      size += Number(answer.headers.get("content-length"));
+/** Can this part be loaded now? After a failure not for a minute, or every move would try again. */
+const missing = (p: number): boolean => p >= 0 && !player.roads[PARTS[p]!.goal!] && !(Date.now() - failed[p]! < 60_000);
+const roadTo = (goal: number): number => PARTS.findIndex((part) => part.goal === goal);
+
+/** The part that is still missing for a board, or for those that the next two moves can lead to. -1 if there is none. */
+function needed(board: Uint8Array): number {
+  const top = largest(board), sets = player.network.sets, road = roadTo(top + 1);
+  if (sets < (top < 10 ? 1 : top < 11 ? 2 : SETS)) return sets;
+  return missing(road) && chainOf(board, top + 1) >= FIRST ? road : -1;
+}
+/** The part to load while it plays on, or -1. Most games never need the road to a 65536, so that one waits for a 32768. */
+function ahead(board: Uint8Array): number {
+  const top = largest(board), sets = player.network.sets, road = top < 12 ? -1 : roadTo(Math.max(top + 1, 15));
+  if (sets < SETS) return top >= [0, 8, 9][sets]! && missing(sets) ? sets : -1;
+  return missing(road) ? road : -1;
+}
+
+/** Downloads a part, or waits for the one that is on its way. */
+const load = (p: number): Promise<void> =>
+  (loading ??= get(p)
+    .catch((error) => {
+      failed[p] = Date.now();
+      throw error;
+    })
+    .finally(() => (loading = undefined)));
+
+async function get(p: number): Promise<void> {
+  const { goal } = PARTS[p]!, packed = zipped[p] ?? (await download(p));
+  if (goal) {
+    // A game is only on one road, and each takes 200 or 300 MB. So the others go, but not what has been downloaded.
+    if (severalRoads) zipped[p] = packed;
+    for (const other in player.roads) delete player.roads[other];
+  }
+  const data = await new Response(packed.stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+  if (goal) player.roads[goal] = new Road(data);
+  else player.network.add(data);
+}
+
+async function download(p: number): Promise<Blob> {
+  const answers = await Promise.all(Array.from({ length: PARTS[p]!.pieces }, (_, i) => fetch(beside(`network-${p}-${i}.bin`))));
+  let size = 0, got = 0;
+  for (const answer of answers) {
+    if (!answer.ok) throw new Error(`the server answered ${answer.status}`);
+    size += Number(answer.headers.get("content-length"));
+  }
+  const pieces = answers.map(async (answer) => {
+    const parts: Uint8Array<ArrayBuffer>[] = [];
+    for (const reader = answer.body!.getReader(); ; ) {
+      const { value } = await reader.read();
+      if (!value) return parts;
+      parts.push(value);
+      got += value.length;
+      if (waiting) tell({ loading: size ? Math.min(got / size, 1) : 0 });
     }
-    const pieces = answers.map(async (answer) => {
-      const parts: Uint8Array<ArrayBuffer>[] = [];
-      for (const reader = answer.body!.getReader(); ; ) {
-        const { value } = await reader.read();
-        if (!value) return parts;
-        parts.push(value);
-        got += value.length;
-        if (waiting) tell({ loading: size ? Math.min(got / size, 1) : 0 });
-      }
-    });
-    const packed = new Blob((await Promise.all(pieces)).flat());
-    const data = await new Response(packed.stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
-    if (road) player.road = new Road(data);
-    else player.network.add(data);
-  })().finally(() => (loading = undefined)));
+  });
+  return new Blob((await Promise.all(pieces)).flat());
+}
 
 self.onmessage = async ({ data }: MessageEvent<Question>) => {
   if ("places" in data) return void player.tables.push(new Table(data.T, data.places));
   const board = Uint8Array.from(data.board, (digit) => parseInt(digit, 18));
-  const needed = Player.partsFor(board);
-  while (player.parts < Math.min(needed, parts)) {
+  for (let p; (p = needed(board)) >= 0; ) {
     waiting = true;
     try {
-      await load();
+      await load(p);
     } catch (error) {
       if (typeof DecompressionStream === "undefined") return tell({ trouble: "browser" });
       console.error(error);
-      if (player.parts === PIECES.length) parts--; // it can play without the one for the road
-      else {
-        tell({ trouble: "network" });
-        await new Promise((done) => setTimeout(done, 3000));
-      }
+      if (PARTS[p]!.goal) continue; // it can play without a road
+      tell({ trouble: "network" });
+      await new Promise((done) => setTimeout(done, 3000));
     }
   }
   waiting = false;
   tell({ board: data.board, move: player.choose(board) });
   // the next part, before it is needed
-  if (player.parts < parts && largest(board) >= [0, 8, 9, 12][player.parts]!) load().catch(() => {});
+  const p = ahead(board);
+  if (p >= 0) load(p).catch(() => {});
 };

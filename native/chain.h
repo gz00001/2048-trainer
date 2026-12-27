@@ -1,5 +1,5 @@
 /*
- * A network for the road to one big tile, which says how likely it is to get there.
+ * The part of the network for the road to one big tile, a 32768 or a 65536. It says how likely it is to get there.
  *
  * On the way to a 65536 the board holds a 32768, then a 16384 too, then an 8192 and so on: a chain, each half the one
  * before. None of these can merge until a second one of the smallest is made, and then everything falls together. So
@@ -7,7 +7,7 @@
  * board they are written as codes: 13 is the smallest of the chain, which the next one has to be built beside, 14 the
  * one before it, and 15 any other. With two of them it is 14 and 15, with one it is 15.
  *
- * The network has tables of its own for each length of the chain. Its weights add up to a number x, and the chance is
+ * There are tables for each length of the chain, from FIRST on: until then the other part plays (engine.h). Its weights add up to a number x, and the chance is
  * scale / (1 + e^-x). The scale is about the best chance that boards with that chain have: early on that is small, and
  * without it the network would hardly see a difference between a good board and a lost one.
  *
@@ -17,7 +17,7 @@
  * With six tiles of the chain in place the tables of endgame.h know the exact chance (ends.h), and with five sometimes.
  * That is what the network learns from: how good are the boards on which the tables take over?
  *
- * chain.c trains it and bot.c plays with it: one network, a road_t, for each goal.
+ * late.h has the practice for it. A road_t is the part for one goal.
  */
 #ifndef CHAIN_H
 #define CHAIN_H
@@ -28,6 +28,7 @@
 #define SMALLEST 5 /* the chain never goes below a 64: the last few tiles are played as they are */
 #define CHAINS 11
 #define DONE -1
+#define FIRST 4
 
 typedef struct {
     u32 at, small, tab, small_tab, cube, square, base;
@@ -38,11 +39,12 @@ typedef struct {
 #define FINE 2048
 typedef struct {
     int goal; /* the tile on the way: 16 is a 65536 */
-    int from; /* it knows boards with at least this many tiles of the chain */
+    int from; /* it plays boards with at least this many tiles of the chain: those stages have started to learn */
     size_t ncells;
     cell_t *cells;
     int16_t *weights;
     float scale[CHAINS + 1];
+    float rest[CHAINS + 1]; /* what a weight that nobody has learned counts as */
     float apart; /* what is left of the chance when two tiles of the chain that follow each other aren't side by side */
     chain_set_t sets[CHAINS];
 } road_t;
@@ -57,7 +59,7 @@ static u16 chain_left[KINDS][65536], chain_right[KINDS][65536];
 static inline int kind_of(const road_t *R, int length) { return length == longest(R) ? 3 : length < 3 ? length - 1 : 2; }
 static inline int last_code(int length) { return length < 3 ? 16 - length : 13; } /* of the smallest one */
 
-static void build_chain_rows(void)
+static inline void build_chain_rows(void)
 {
     for (int kind = 0; kind < KINDS; kind++) {
         const u32 last = last_code(kind + 1);
@@ -155,16 +157,23 @@ static inline int chain_of(const road_t *R, const uint8_t *cells16, u64 *board, 
 
 /* ---- the network ---- */
 
-static void build_road(road_t *R, int goal, bool to_learn)
+static road_t *roads[17]; /* by their goal */
+
+/* besides its weights */
+static void know_nothing(road_t *R)
 {
-    size_t at = 0;
-    memset(R, 0, sizeof *R);
-    R->goal = goal;
     R->from = CHAINS;
     R->apart = 0.6f;
     for (int w = 0; w <= CHAINS; w++)
-        R->scale[w] = 1;
-    for (int w = 1; w <= longest(R); w++) {
+        R->scale[w] = 1, R->rest[w] = 0;
+}
+static road_t *build_road(int goal, bool to_learn)
+{
+    size_t at = 0;
+    road_t *R = calloc(1, sizeof *R);
+    R->goal = goal;
+    know_nothing(R);
+    for (int w = FIRST; w <= longest(R); w++) {
         chain_set_t *s = &R->sets[w];
         const u32 codes = w < 3 ? w : 3, small = wanted(R, w) + (w == longest(R)); /* nothing, and the tiles before the one wanted */
         s->base = small + codes;
@@ -193,6 +202,7 @@ static void build_road(road_t *R, int goal, bool to_learn)
     }
     R->cells = to_learn ? room : NULL;
     R->weights = to_learn ? NULL : room;
+    return roads[goal] = R;
 }
 
 /* where a board's weights are; the patterns are those of engine.h */
@@ -248,58 +258,6 @@ static inline float chain_sum(const road_t *R, const u32 *ix)
 static inline float as_part(float x) { return 1 / (1 + expf(-x)); } /* of the scale */
 static inline float as_chance(const road_t *R, float x, int length) { return R->scale[length] * as_part(x); }
 
-/* The file: a header, the scales, and the blocks of weights that were learned */
-#define ROAD_MAGIC 0x32414F52 /* "ROA2" */
-#define ROAD_BLOCK 4096
-static inline size_t road_block(const road_t *R, u32 block)
-{
-    size_t left = R->ncells - (size_t)block * ROAD_BLOCK;
-    return left < ROAD_BLOCK ? left : ROAD_BLOCK;
-}
-static inline bool write_road(const road_t *R, const char *path)
-{
-    char tmp[4096];
-    snprintf(tmp, sizeof tmp, "%s.new", path);
-    FILE *f = fopen(tmp, "wb");
-    if (!f)
-        return false;
-    u32 head[4] = {ROAD_MAGIC, R->goal, R->ncells, R->from};
-    bool ok = fwrite(head, sizeof head, 1, f) == 1 && fwrite(R->scale, sizeof R->scale, 1, f) == 1 && fwrite(&R->apart, sizeof R->apart, 1, f) == 1;
-    for (u32 block = 0; ok && block < (R->ncells + ROAD_BLOCK - 1) / ROAD_BLOCK; block++) {
-        const cell_t *c = R->cells + (size_t)block * ROAD_BLOCK;
-        size_t n = road_block(R, block);
-        u32 any = 0;
-        for (size_t i = 0; i < n; i++)
-            any |= c[i].r != 0; /* a weight that is only what it started as doesn't count */
-        if (any)
-            ok = fwrite(&block, sizeof block, 1, f) == 1 && fwrite(c, sizeof *c, n, f) == n;
-    }
-    ok = fclose(f) == 0 && ok;
-    return ok && rename(tmp, path) == 0;
-}
-/* 1: read, 0: there is no such file, -1: it is damaged or for another goal */
-static inline int read_road(road_t *R, const char *path)
-{
-    static cell_t c[ROAD_BLOCK];
-    FILE *f = fopen(path, "rb");
-    u32 head[4], block;
-    if (!f)
-        return 0;
-    bool ok = fread(head, sizeof head, 1, f) == 1 && head[0] == ROAD_MAGIC && head[1] == (u32)R->goal && head[2] == (u32)R->ncells && fread(R->scale, sizeof R->scale, 1, f) == 1 && fread(&R->apart, sizeof R->apart, 1, f) == 1;
-    if (ok)
-        R->from = head[3];
-    while (ok && fread(&block, sizeof block, 1, f) == 1) {
-        size_t at = (size_t)block * ROAD_BLOCK, n = at < R->ncells ? road_block(R, block) : 0;
-        ok = n && fread(c, sizeof *c, n, f) == n;
-        if (ok && R->cells)
-            memcpy(R->cells + at, c, n * sizeof *c);
-        for (size_t i = 0; ok && R->weights && i < n; i++)
-            R->weights[at + i] = lrintf(fminf(fmaxf(c[i].w * FINE, -32767), 32767));
-    }
-    fclose(f);
-    return ok ? 1 : -1;
-}
-
 /* ---- playing ---- */
 
 /* The tables' chance for a board after a move, whose chain has just got as long as this; below 0 if they don't know it.
@@ -327,7 +285,7 @@ static inline int chain_choose(const road_t *R, u64 b, int length, u64 *next, in
 {
     u64 after[4];
     u32 ix[4][LOOKUPS];
-    float left[4], top = 0;
+    float left[4] = {0}, top = 0;
     int w[4], best = -1;
     bool differ = false;
     chain_moves(R, b, length, after);
@@ -354,6 +312,21 @@ static inline int chain_choose(const road_t *R, u64 b, int length, u64 *next, in
     if (best >= 0)
         *next = after[best], *next_length = w[best], *next_left = left[best];
     return best;
+}
+
+/* the road that a board is on: to the tile twice as large as its largest. NULL if there is none, if its chain is too
+ * short, or if one of its tiles is there twice: those are about to merge, and the other part of the network can do that */
+static inline const road_t *road_of(const uint8_t *cells16, u64 *board, int *length)
+{
+    int top = 0;
+    bool pair;
+    for (int k = 0; k < 16; k++)
+        top = cells16[k] > top ? cells16[k] : top;
+    const road_t *R = top < 16 ? roads[top + 1] : NULL;
+    if (!R || R->from == CHAINS)
+        return NULL;
+    *length = chain_of(R, cells16, board, &pair);
+    return pair || *length < R->from ? NULL : R;
 }
 
 /* the same looking ahead: the chance, over every tile that can come */

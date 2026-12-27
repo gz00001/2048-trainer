@@ -206,18 +206,17 @@ static void check_table_moves(void)
 /* The board as the network for a road sees it (chain.h), against the board itself: the same moves must lead to the same. */
 static void check_road(void)
 {
-    static road_t R;
     int longer = 0, merged = 0, apart = 0;
     build_chain_rows();
     for (int goal = 15; goal <= 16; goal++) {
-        build_road(&R, goal, false);
+        const road_t *R = build_road(goal, false);
         for (int n = 0; n < 300000; n++) {
             uint8_t cells[16] = {0}, out[16];
             u64 b, x, after[4];
             bool pair, still;
             int length = 1 + next_random64(&seed) % (goal - 1 - SMALLEST);
             /* a chain anywhere, sometimes with its last tile twice, and smaller ones around it */
-            for (int i = 0; i < length + (length == longest(&R) && n % 3 == 0); i++) {
+            for (int i = 0; i < length + (length == longest(R) && n % 3 == 0); i++) {
                 int k;
                 while (cells[k = next_random64(&seed) % 16])
                     ;
@@ -226,17 +225,17 @@ static void check_road(void)
             for (int k = 0; k < 16; k++) {
                 u64 z = next_random64(&seed);
                 if (!cells[k] && z % 4)
-                    cells[k] = (z >> 8) % (wanted(&R, length) + (length == longest(&R)));
+                    cells[k] = (z >> 8) % (wanted(R, length) + (length == longest(R)));
             }
-            OK(chain_of(&R, cells, &b, &pair) == length, "a chain of %d in %016llx", length, (long long)b);
-            chain_moves(&R, b, length, after);
+            OK(chain_of(R, cells, &b, &pair) == length, "a chain of %d in %016llx", length, (long long)b);
+            chain_moves(R, b, length, after);
             for (int d = 0; d < 4; d++) {
                 float left;
                 int points = play_move(cells, d, out), last = goal - length, now;
                 OK((points >= 0) == (after[d] != b), "move %d of %016llx", d, (long long)b);
                 if (points < 0)
                     continue;
-                now = settle(&R, b, &after[d], length, &left);
+                now = settle(R, b, &after[d], length, &left);
                 int twice = 0, before = 0, more = 0;
                 for (int k = 0; k < 16; k++)
                     twice += out[k] == last, before += cells[k] == last + 1, more += out[k] == last + 1;
@@ -247,7 +246,7 @@ static void check_road(void)
                     merged++;
                     continue;
                 }
-                OK(chain_of(&R, out, &x, &still) == now && x == after[d], "move %d of %016llx is %016llx with %d in place, not %016llx", d, (long long)b, (long long)after[d], now, (long long)x);
+                OK(chain_of(R, out, &x, &still) == now && x == after[d], "move %d of %016llx is %016llx with %d in place, not %016llx", d, (long long)b, (long long)after[d], now, (long long)x);
                 longer += now > length;
                 apart += left < 1;
             }

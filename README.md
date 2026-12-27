@@ -27,21 +27,28 @@ npm run build:viewer # desktop progress window: viewer\bin\2048 Trainer.exe
 
 ## The big network
 
-`native/` trains a much stronger network on a small computer, in the background, for as long as it is left running. It is written in C for 64-bit Arm (Linux and gcc) and was made for a Raspberry Pi 5, where three processor cores make about 430,000 moves a second.
+`native/` trains a much stronger network on a small computer, in the background, for as long as it is left running. It is written in C for 64-bit Arm (Linux and gcc) and was made for a Raspberry Pi 5 with 8 GB of memory.
 
 ```
 cd native
 gcc -O3 -mcpu=native -fno-strict-aliasing -o train train.c -lpthread -lm
-gcc -O3 -mcpu=native -fno-strict-aliasing -o play play.c -lpthread -lm
-./train --dir DIR --status FILE --threads 3   # train; the options are at the top of train.c
-./play DIR/best.net --games 1000 --look 1     # see how far it gets when it looks ahead
+gcc -O3 -mcpu=native -fno-strict-aliasing -o bot bot.c -lpthread -lm
+./train --dir DIR --status FILE --threads 4          # train; the options are at the top of train.c
+./bot DIR/best.net --games 1000                      # see how far it gets when it looks ahead; the options are at the top of bot.c
+./bot DIR/best.net --games 2000 --seed 0 --tables 0  # the same in the trainer's own test games, without endgame tables
 ```
 
-- **The network** has 8 patterns of six cells and 5 of four, with tables of their own for each stage of the game: from the start, and once there is a 4096, an 8192, a 16384 and a 32768. A weight that is new in one stage starts as the same weight in the stage before, so no stage starts from nothing. That is 348 million weights, in up to 2.8 GB of memory.
+It is one network in one file, trained by one program. Until 26 December 2026 the last part was a network of its own, with a file and a trainer of its own.
+
+- **The general part** plays every board up to an 8192, and most of those after it. It says how many points are still to come. It has 8 patterns of six cells and 5 of four, with tables of their own for each stage of the game: from the start, and once there is a 4096, an 8192, a 16384 and a 32768. A weight that is new in one stage starts as the same weight in the stage before, so no stage starts from nothing. That is 350 million weights.
+- **The last part** (`native/chain.h`) is for the last stretches to a 32768 and to a 65536. It doesn't count points. It says how likely it is to get from this board to that tile. On the way to a 32768 it plays once there is a 16384, an 8192, a 4096 and a 2048, and on the way to a 65536 once there are four such tiles from the 32768 down. It looks at the same patterns, with tables of their own for each number of large tiles that are there. That is another 248 million weights.
 - **Learning** starts from nothing. Every weight has a learning rate of its own, which falls once its errors cancel out (temporal coherence learning). The stages, the small patterns and the learning rates follow [Jaśkowski's paper on 2048](https://arxiv.org/abs/1604.05085).
-- **Rounds.** After every 250 million practice moves (`--round`) it plays the same 2,000 test games, without looking ahead. The first 128 are the site's own.
-- **How far it gets.** After 850 million practice moves, about 35 minutes, it averaged 227,737 points on 1,000 new games without looking ahead, with a 16384 in 55% of them. Looking one tile ahead, it averaged 295,560 with a 16384 in 81% of 120 games. It was still improving quickly.
-- **Saving.** Training stays in memory. Every 2 hours (`--save-hours`) and when it is stopped (SIGTERM), everything it has learned goes to `DIR/latest.net`, and a restart carries on from there. `best.net` is the best of the networks it has saved. A power cut in the middle of a save does no harm, and if a file is ever damaged, it notices and uses the other one.
+- **Practice** is whole games for the general part, and about half of all moves (`--late`) are for the last part (`native/late.h`). It practises in pieces: from a board where one more large tile is in place to the next one. The boards come from its own games. The last piece starts to learn first, and each one before it a few million moves later (`--head-start`). Every piece starts by itself, once there are enough boards for it, and with what the general part knows by then. Close to the goal it learns from exact endgame tables (`--tables`, 0.75 GB).
+- **Rounds.** After every 250 million practice moves (`--round`) it plays the same 2,000 whole games as a test, with the whole network and without looking ahead. The first 128 are the site's own.
+- **Gentler before a save.** At full strength it keeps overshooting, so one round can be a few percent worse than the one before. In the last three rounds before each save it learns at a tenth of its strength or less, which evens that out. `--settle 0` turns that off. It also stays off when a round takes more than a sixth of the time between two saves.
+- **How far it gets.** This is from the general part alone, before there was a last part. After 850 million practice moves, about 35 minutes, it averaged 227,737 points on 1,000 new games without looking ahead, with a 16384 in 55% of them. Looking one tile ahead, it averaged 295,560 with a 16384 in 81% of 120 games. It was still improving quickly. The network as it is now hasn't been measured yet.
+- **Memory.** Up to 2.8 GB for the general part, 2 GB for the last part once all of it has started, and the endgame tables: at most 5.6 GB. That is worked out, not measured.
+- **Saving.** Training stays in memory. Every 2 hours (`--save-hours`) and when it is stopped (SIGTERM), everything it has learned goes to `DIR/latest.net`, and a restart carries on from there. `best.net` is the best of the networks it has saved. Each of the two files is the whole network. One is about 0.6 GB, and will grow to perhaps 1 to 1.5 GB as the part for a 65536 learns. Files from before there was a last part still load, but an older trainer can't read a new file. A power cut in the middle of a save does no harm, and if a file is ever damaged, it notices and uses the other one.
 - **Heat.** It pauses at 70 C (`--max-temp`) and carries on 8 degrees lower.
 - **Watching and controlling it.** The folder of `--status` also gets `history.json`, every test so far. An empty file named `pause` there makes it wait, with everything kept in memory, until the file is removed. One named `save` makes it save now.
 
@@ -61,13 +68,13 @@ native/bot DIR/best.net --games 300                                           # 
 - **Nothing about the game is different.** Every game starts from an empty board, every move is a key press that the page can't tell from a real one, and there is no undo. The game picks the new tiles itself. After each move the player reads the state that the game saves in the browser anyway.
 - **The proof.** A game that made it is kept with its moves, the state the game saved and a picture, and at the end with the browser's storage. `proof.ts` goes through it from the first tile to the last: every board has to be the one before it, after that key, plus exactly one new 2 or 4, and the score has to be the game's own.
 - **The video.** `video.ts` turns a kept game into a video in 4K (3840 x 2160) with 60 pictures a second. It shows every move, 10 a second, with the tiles sliding to where they go (`--speed` changes that). The game itself was played 300 moves a second and more, far too fast to see. A 65536 takes about 50 minutes to watch, a 131072 about 1 hour 40. It isn't filmed during the game, because the windows are hidden and hardly drawn. Afterwards the original's own page draws every tile, every digit and the empty board once, and the pictures are put together from those. Five boards of every game are compared with what the page draws itself, and there is no video if one is off. A 131072 takes a Pi 5 about a day beside the trainers, 0.8 GB of memory and about 1 GB of disk. New and merged tiles are simply there, without the little pop of the original, and the digits of the scores are all equally wide, so that they stand still.
-- **The player** (`native/bot.c`) looks one tile ahead with the network. From a 16384 on, the network gets to see the board with its largest tiles halved, down to the first gap: 32768 16384 2048 becomes 8192 4096 2048. Nothing about which tiles can be merged changes, and it has practised those boards far more often. Looking two tiles ahead made no clear difference on the last stretch to 65536 (1.7% of 300 games against 1.6% of 2,000), at a twelfth of the speed.
+- **The player** (`native/bot.c`) looks one tile ahead with the network. On the last stretches to a 32768 and a 65536 the last part of the network chooses the move, and the general part everywhere else. From a 16384 on, the general part gets to see the board with its largest tiles halved, down to the first gap: 32768 16384 2048 becomes 8192 4096 2048. Nothing about which tiles can be merged changes, and it has practised those boards far more often. Looking two tiles ahead made no clear difference on the last stretch to 65536 (1.7% of 300 games against 1.6% of 2,000), at a twelfth of the speed.
 - **A 65536** can only merge with another one, so until then it is a wall: it stays where it is and the other 15 cells are played as usual.
-- **Endgame tables** (`native/endgame.h`) take over once the five or six largest tiles are in place, and for the very last step to 131072, seven. They hold the exact chance of making the next one: 789 million boards in 3.6 GB. A move may shift a large tile if the next one puts it back, which is often the only way out: with it, 512 comes off in 70% of games with six in place instead of 41%. They take about a quarter of an hour to work out, and `--keep-tables FILE` keeps them. They matter more than anything else here: with 1,000 points to go to a 32768, the network alone makes it in 7.5% of 1,500 games, and with them it is 56.5%.
-- **A network for the road** (`native/chain.c`, new and still learning) is trained for one thing only: how likely is it to get from this board to the next big tile? The general network learns to score points, and the tables are only any use if the big tiles are lined up for them. Train one with `./chain NET --goal 15 --starts BOARDS --from 1 --minutes 240 --teacher best.net` and play with it with `--road NET`.
+- **Endgame tables** (`native/endgame.h`) take over once the five or six largest tiles are in place, and for the very last step to 131072, seven. They hold the exact chance of making the next one: 789 million boards in 3.6 GB. A move may shift a large tile if the next one puts it back, which is often the only way out: with it, 512 comes off in 70% of games with six in place instead of 41%. They take about a quarter of an hour to work out, and `--keep-tables FILE` keeps them. After a restart they are used right from that file, so when another program needs the memory, some of them can go and be read again. They matter more than anything else here: with 1,000 points to go to a 32768, the network alone makes it in 7.5% of 1,500 games, and with them it is 56.5%.
+- **The network and the tables together.** The tables are only any use if the large tiles are lined up for them, and that is what the last part of the network learns. Where both know a board, the tables choose the move if their chance is more than 0.7 of what the network hopes for.
 - **Its own copy of the game** is for thinking ahead and for measuring. The tests play the original's code and compare every move.
 
-**How far it gets** (its own copy, the network from round 90):
+**How far it gets** (its own copy, the network from round 90, when it only had the general part):
 
 | From | Next | Made it |
 |---|---|---|
@@ -84,18 +91,17 @@ Every big tile that has to stay put takes a cell away from building the next, an
 
 `space/` puts the bot on a web page that needs no server, for a [Hugging Face Space](https://huggingface.co/spaces/gz00001/2048). The original game runs with its own scripts and styles, the bot plays it in a worker beside the page, and the visitor can take over at any time.
 
-- **The network** is the one the Pi trained, in 52 MB instead of 510. A page doesn't need what the weights use to learn, nor the tables above an 8192, since larger tiles are halved anyway, and it can round every weight to a multiple of 8. The first 11 MB are enough to start, the rest is loaded once the tiles get that large.
-- **From a 16384 to a 32768** it plays with the network for that road, in 10 MB, once four tiles of the chain are in place. That matters more than anything else: from a fresh 16384, it makes a 32768 in 38% of 150 games instead of 3% of 400.
+- **The network** is the one the Pi trained, made small. A page doesn't need what the weights use to learn, nor the general part's tables above an 8192, since larger tiles are halved anyway, and it can round the weights. `space/pack.ts` reads the trainer's one file and writes all the parts the page needs: three for the general part, and one each for the last stretches that the file knows. Each comes in pieces of less than 10 MB, and `network.json` says how many there are. The first part is enough to start, the rest is loaded after it.
+- **From a 16384 to a 32768** it plays with the last part of the network, once four large tiles are there. That matters more than anything else: from a fresh 16384, it made a 32768 in 38% of 150 games instead of 3% of 400.
 - **The endgame table** for the last 512 before a 32768 is worked out in the browser, beside the game: 69 million boards in 330 MB. That takes a few minutes and starts with the first 2048. It adds a little, so phones and computers with little memory do without it.
-- **How strong it is:** the page's own code makes a 16384 in 91% of 150 games and a 32768 in 40%, or 34% without the table.
+- **How strong it is:** the page's own code made a 16384 in 91% of 150 games and a 32768 in 40%, or 34% without the table. Like the 38% above, that is from 26 December 2026, when the two parts were still trained apart. In small, they were 52 MB and 10 MB.
 
 ```
-node --experimental-strip-types space/pack.ts DIR/best.net SMALL    # the network, small enough for a page
-node --experimental-strip-types space/pack-road.ts ROAD SMALL       # the one for the road to a 32768
+node --experimental-strip-types space/pack.ts DIR/best.net SMALL    # the whole network, small enough for a page
 node space/make-page.mjs GAME SMALL PAGE                            # the original with the bot added: any web server will do
 ```
 
-PAGE is then everything the Space holds. (Hugging Face can also build a page itself, but only for accounts with credits.)
+PAGE is then everything the Space holds. A better network gets there by hand: run both again and upload PAGE. (Hugging Face can also build a page itself, but only for accounts with credits.)
 
 The site at the top doesn't use any of this yet. An earlier plan for that is in `docs/superpowers/specs/2026-12-14-big-network-design.md`.
 
