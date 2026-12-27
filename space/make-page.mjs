@@ -35,7 +35,9 @@ change(
   '<p class="game-explanation">',
   `<div class="bot-bar">
       <button type="button" id="bot-button">Pause the bot</button>
-      <label>Speed <input type="range" id="bot-speed" min="0" max="5" step="1" value="2"><output id="bot-speed-text" for="bot-speed"></output></label>
+      <label>Speed <input type="range" id="bot-speed" min="0" max="7" step="1" value="2"><output id="bot-speed-text" for="bot-speed"></output></label>
+      <label class="bot-switch"><input type="checkbox" id="bot-full-speed">Maximum speed</label>
+      <label class="bot-switch"><input type="checkbox" id="bot-animations" checked>Animations</label>
     </div>
     <p class="bot-line" id="bot-line" aria-live="polite"></p>
 

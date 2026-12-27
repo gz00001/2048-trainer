@@ -149,7 +149,7 @@ function nothing(): string {
 
 /** The page's own scripts with only as much of a browser around them as they use. `frame` draws one picture. */
 function open(page: string, download: (file: string) => Response, { fine = true, memory = 8 as number | undefined, note = null as string | null } = {}) {
-  const element = () => ({ style: {}, classList: { add() {}, remove() {}, toggle() {} }, on: {} as Record<string, () => void>, addEventListener(name: string, f: () => void) { this.on[name] = f; }, textContent: "", value: "2", max: 0 });
+  const element = () => ({ style: { set: {} as Record<string, string>, setProperty(name: string, to: string) { this.set[name] = to; } }, classes: new Set<string>(), get classList() { const { classes } = this; return { add() {}, remove() {}, toggle: (name: string, on: boolean) => void (on ? classes.add(name) : classes.delete(name)) }; }, className: "", childNodes: [] as unknown[], appendChild(one: unknown) { this.childNodes.push(one); }, removeChild(one: unknown) { this.childNodes.splice(this.childNodes.indexOf(one), 1); }, on: {} as Record<string, () => void>, addEventListener(name: string, f: () => void) { this.on[name] = f; }, textContent: "", value: "2", max: 0, checked: false, disabled: false });
   const parts: Record<string, ReturnType<typeof element>> = {}, asked: string[] = [], quiet: string[] = [], workers: string[] = [];
   const makers: Record<number, Worker> = {}, stored: Record<string, string> = note === null ? {} : { "bot-table": note };
   let now = 0, frames: ((now: number) => void)[] = [];
@@ -172,7 +172,7 @@ function open(page: string, download: (file: string) => Response, { fine = true,
     }
     postMessage(data: unknown) { setImmediate(() => this.inside.onmessage({ data: structuredClone(data) })); }
   }
-  const context: Record<string, any> = { console, Worker, navigator: { deviceMemory: memory }, matchMedia: () => ({ matches: fine }), addEventListener() {}, sessionStorage: { setItem: (name: string, text: string) => (stored[name] = text), getItem: (name: string) => stored[name] ?? null }, document: { getElementById: (id: string) => (parts[id] ??= element()), body: element() }, performance: { now: () => now } };
+  const context: Record<string, any> = { console, Worker, navigator: { deviceMemory: memory }, matchMedia: () => ({ matches: fine }), addEventListener() {}, sessionStorage: { setItem: (name: string, text: string) => (stored[name] = text), getItem: (name: string) => stored[name] ?? null }, document: { getElementById: (id: string) => (parts[id] ??= element()), querySelector: (what: string) => (parts[what] ??= element()), createElement: element, body: (parts.body = element()) }, performance: { now: () => now } };
   context.window = context;
   context.requestAnimationFrame = (f: (now: number) => void) => frames.push(f);
   vm.createContext(context);
@@ -182,7 +182,7 @@ function open(page: string, download: (file: string) => Response, { fine = true,
   for (const file of ["js/grid.js", "js/tile.js", "js/game_manager.js", "bot/bot.js"]) vm.runInContext(readFileSync(join(page, file), "utf8"), context);
   const game = vm.runInContext("new GameManager(4, Input, Screen, Store)", context);
   return {
-    game, context, parts, asked, quiet, workers, makers, stored,
+    game, context, document: element, parts, asked, quiet, workers, makers, stored,
     moves: () => context.bot.moves() as number,
     board: () => context.bot.board() as string,
     frame() { now += 1000 / 60; const due = frames; frames = []; for (const f of due) f(now); },
@@ -213,8 +213,31 @@ test("the bot plays the original on the web page, and the visitor can take over"
   assert.match(line(), /The bot is playing/);
   assert.match(visitor.quiet.join(), /503/);
 
-  visitor.parts["bot-speed"]!.value = "5"; // 200 moves a second
+  // tiles slide and pop up between two moves, and the visitor can switch that off
+  const motion = () => [visitor.parts.body!.classes.has("bot-still"), visitor.parts.body!.style.set["--bot-slide"], visitor.parts.body!.style.set["--bot-pop"]];
+  visitor.parts["bot-animations"]!.checked = true;
+  for (const [step, slide, pop] of [["0", 100, 200], ["2", 50, 33], ["3", 23, 0]] as const) {
+    visitor.parts["bot-speed"]!.value = step;
+    visitor.parts["bot-speed"]!.on.input!();
+    const [still, a, b] = motion();
+    assert.deepEqual([still, Math.round(parseFloat(String(a))), Math.round(parseFloat(String(b)))], [false, slide, pop]);
+  }
+  visitor.parts["bot-animations"]!.checked = false;
+  visitor.parts["bot-animations"]!.on.change!();
+  assert.equal(motion()[0], true);
+  visitor.parts["bot-animations"]!.checked = true;
+
+  visitor.parts["bot-speed"]!.value = "7";
   visitor.parts["bot-speed"]!.on.input!();
+  assert.equal(visitor.parts["bot-speed-text"]!.textContent, "1000 moves a second");
+  assert.equal(motion()[0], true); // too fast for that
+  // the switch: as fast as it goes, whatever the slider says, and the page shows how fast that is
+  visitor.parts["bot-speed"]!.value = "0";
+  visitor.parts["bot-speed"]!.on.input!();
+  visitor.parts["bot-full-speed"]!.checked = true;
+  visitor.parts["bot-full-speed"]!.on.change!();
+  assert.equal(visitor.parts["bot-speed"]!.disabled, true);
+  await until("its real speed", () => +visitor.parts["bot-speed-text"]!.textContent.split(" ")[0]! > 20);
   let over = 0, won = false;
   const end = visitor.game.actuate;
   visitor.game.actuate = function () { if (this.over) over++; won ||= this.won; end.call(this); };
@@ -227,7 +250,11 @@ test("the bot plays the original on the web page, and the visitor can take over"
   visitor.game.grid.eachCell((_x: number, _y: number, tile: { value: number } | null) => { if (tile) tile.value = 1024; });
   await until("a 2048", () => visitor.game.won);
   assert.equal(visitor.game.keepPlaying, true);
-  await until("playing on", () => visitor.moves() % 10 === 0);
+  await until("the table's worker", () => visitor.makers[9] !== undefined);
+  // the ring around it stays until its animation is over
+  const rings = visitor.parts[".game-container"]!.childNodes[0] as ReturnType<typeof visitor.document>;
+  assert.match(rings.childNodes.map((one: any) => one.className).join(), /tile-position-\d-\d bot-largest/);
+  assert.ok(rings.childNodes.length <= 21);
   assert.equal(visitor.game.actuator.wins, 0);
   assert.deepEqual(visitor.workers, ["bot/worker.js", "bot/tables.js"]);
   assert.deepEqual(Object.keys(visitor.makers), ["9"]);

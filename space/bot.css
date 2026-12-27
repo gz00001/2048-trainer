@@ -23,19 +23,32 @@
 .bot-bar button:focus-visible, .bot-bar input:focus-visible { outline: 3px solid #edc22e; outline-offset: 2px; }
 .bot-bar label { display: flex; flex: 1 1 220px; align-items: center; gap: 10px; }
 .bot-bar input { flex: 1; min-width: 80px; height: 40px; margin: 0; accent-color: #8f7a66; }
-.bot-bar output { flex: none; width: 150px; font-variant-numeric: tabular-nums; }
+.bot-bar input:disabled { opacity: 0.4; }
+.bot-bar .bot-switch { flex: none; cursor: pointer; }
+.bot-bar .bot-switch input { flex: none; min-width: 0; width: 20px; height: 20px; cursor: pointer; }
+.bot-bar output { flex: none; width: 170px; font-variant-numeric: tabular-nums; }
 .bot-line { min-height: 1.65em; margin: 10px 0 0; }
 .above-game .game-intro { max-width: 340px; }
 
-.bot-fast .tile, .bot-fast .tile .tile-inner { transition: none; animation: none; }
-.bot-fast .score-addition { display: none; }
-@media (prefers-reduced-motion: reduce) {
-  .tile, .tile .tile-inner { transition: none !important; animation: none !important; }
+/* The game's own animations, but as long as bot.js says, so that they are over before the next move */
+.tile { transition-duration: var(--bot-slide, 100ms); }
+.tile-new .tile-inner, .tile-merged .tile-inner { animation-duration: var(--bot-pop, 200ms); animation-delay: var(--bot-slide, 100ms); }
+.bot-still .tile:not(.bot-ring), .bot-still .tile:not(.bot-ring) .tile-inner { transition: none; animation: none; }
+.bot-still .score-addition { display: none; }
+
+/* a ring around a large merge, in a layer of its own: the game draws all its tiles anew after every move */
+.bot-rings { pointer-events: none; }
+.bot-ring .tile-inner { box-sizing: border-box; border: 6px solid #edc22e; background: none; animation: bot-ring 450ms ease-out both; }
+.bot-ring.bot-largest .tile-inner { border-width: 10px; box-shadow: 0 0 30px 10px rgba(243, 215, 116, 0.8); animation-duration: 900ms; }
+.bot-ring.bot-largest { z-index: 1; }
+@keyframes bot-ring {
+  from { opacity: 1; transform: scale(0.95); }
+  to { opacity: 0; transform: scale(1.45); }
 }
 @media screen and (max-width: 520px) {
   .above-game .game-intro { max-width: 170px; font-size: 15px; }
   /* the slider gets a line of its own */
-  .bot-bar label { flex: 1 1 100%; flex-wrap: wrap; gap: 0 10px; }
-  .bot-bar input { flex: 1 1 100%; order: 1; }
+  .bot-bar label:not(.bot-switch) { flex: 1 1 100%; flex-wrap: wrap; gap: 0 10px; }
+  .bot-bar label:not(.bot-switch) input { flex: 1 1 100%; order: 1; }
   .bot-bar output { width: auto; }
 }
