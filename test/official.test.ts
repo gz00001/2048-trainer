@@ -76,9 +76,10 @@ test("the player gets its network, and is told about its endgame tables", () => 
     assert.deepEqual([net, socket], [player, "--socket"]);
     return rest;
   };
-  assert.deepEqual(options(), [], "it knows itself how large its tables are");
-  assert.deepEqual(options("--tables", "0"), ["--tables", "0"]);
-  assert.deepEqual(options("--tables", "3.6", "--keep-tables", "tables.bin"), ["--tables", "3.6", "--keep-tables", "tables.bin"]);
+  const two = ["--look", "2", "--road-look", "2"];
+  assert.deepEqual(options(), two, "it knows itself how large its tables are");
+  assert.deepEqual(options("--look", "1", "--tables", "0"), ["--look", "1", "--road-look", "1", "--tables", "0"]);
+  assert.deepEqual(options("--tables", "3.6", "--keep-tables", "tables.bin"), [...two, "--tables", "3.6", "--keep-tables", "tables.bin"]);
 });
 
 /** Makes a video of a kept game and looks at some of its pictures: do they show the board of that moment? */
