@@ -8,7 +8,8 @@
  * Practice games start on boards of real games. Once a whole game of train.c makes the tile that a road starts with, for
  * example the 16384 on the road to a 32768, that board is played on as the whole network plays, halving large tiles, until it is on the road.
  * Whole games don't halve them, and get to other boards than those that the network meets when it counts. The practice
- * games that make the tile at the end of a road go on in the same way to the next road.
+ * games that make the tile at the end of a road go on in the same way to the next road. On the way a shorter road can
+ * help (road_of in chain.h), and then it practises from those boards too.
  *
  * A road starts by itself once there are enough boards for it, and with what the rest of the network knows by then.
  */
@@ -105,6 +106,23 @@ static bool feed(late_t *L, u64 real, int *length, u64 *rng)
     if (top == start)
         atomic_fetch_add_explicit(&L->exact, 1, memory_order_relaxed);
     return top == start;
+}
+/* On the way to L's road a shorter one plays: it can practise from there, with the tiles that it sees. */
+static void feed_shorter(const late_t *L, u64 real, int length[MAX_ROADS], u64 *rng)
+{
+    uint8_t cells16[16];
+    u64 b, seen = 0;
+    int l;
+    for (int k = 0; k < 16; k++)
+        cells16[k] = real >> 4 * k & 15;
+    const road_t *R = road_of(cells16, &b, &l);
+    for (int k = 0; k < 16; k++)
+        seen |= (u64)cells16[k] << 4 * k;
+    for (late_t *S = late; S < L; S++)
+        if (S->net == R)
+            feed(S, seen, &length[S - late], rng);
+        else
+            length[S - late] = 0;
 }
 /* The same for the whole games of train.c, up to the tile that the road starts with. From there play_on() goes on. */
 static void feed_whole_game(late_t *L, u64 real, int *length, u64 *rng)
@@ -268,7 +286,7 @@ static float play_stage(late_t *L, int w, bool by_the_rest, u64 *boards, int *n,
 static int play_on(late_t *L, u64 *rng)
 {
     u64 b = from_pool(L, 0, rng), after[4];
-    int n = 0, length = 0, reward[4], d;
+    int n = 0, length = 0, shorter[MAX_ROADS] = {0}, reward[4], d;
     bool there = false;
     while (b && !there && n < STAGE_MOVES && (d = whole_move(b, after, reward)) >= 0) {
         n++;
@@ -276,6 +294,8 @@ static int play_on(late_t *L, u64 *rng)
             break;
         b = spawn_fast(after[d], rng);
         there = feed(L, b, &length, rng);
+        if (!there)
+            feed_shorter(L, b, shorter, rng);
     }
     atomic_fetch_add_explicit(&L->started[0], 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&L->further[0], there, memory_order_relaxed);

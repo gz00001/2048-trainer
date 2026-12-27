@@ -632,6 +632,8 @@ static void check_roads(void)
         if (!R)
             continue;
         for (int k = 0; k < 16; k++)
+            OK(cells16[k] == (on[i].seen >> 4 * k & 15), "cell %d of %016llx is seen as %d", k, (long long)on[i].board, cells16[k]);
+        for (int k = 0; k < 16; k++)
             cells16[k] = on[i].seen >> 4 * k & 15;
         wanted_length = chain_of(R, cells16, &want, &pair);
         OK(b == want && length == wanted_length, "%016llx is seen as %016llx", (long long)on[i].board, (long long)b);

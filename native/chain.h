@@ -329,13 +329,13 @@ static inline const road_t *if_on_it(const road_t *R, const uint8_t *cells16, u6
  *
  * If that road can't help, a shorter one often can: with 32768 4096 2048 1024 the next thing to make is an 8192, and with
  * 32768 16384 4096 2048 too. The road to a 32768 does just that from 16384 8192 4096 2048 on, before anything else
- * merges. So it gets to see the tiles above the first gap halved, and the road to a 16384 after that. */
-static inline const road_t *road_of(const uint8_t *cells16, u64 *board, int *length)
+ * merges. So it gets to see the tiles above the first gap halved, and the road to a 16384 after that.
+ * `seen` is the board, and then those tiles are halved in it. */
+static inline const road_t *road_of(uint8_t *seen, u64 *board, int *length)
 {
-    uint8_t seen[16];
     int top = 0, there[32] = {0};
     for (int k = 0; k < 16; k++)
-        seen[k] = cells16[k], top = seen[k] > top ? seen[k] : top, there[seen[k]]++;
+        top = seen[k] > top ? seen[k] : top, there[seen[k]]++;
     for (; top + 1 >= shortest; top--) {
         const road_t *R = if_on_it(top < 16 ? roads[top + 1] : NULL, seen, board, length);
         if (R)

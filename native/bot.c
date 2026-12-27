@@ -322,8 +322,10 @@ static bool table_move(u64 b, const u64 after[4], const int reward[4], wall_t wa
 static int road_move(mind_t *m, const uint8_t *cells, float *its_chance)
 {
     int length, move;
+    uint8_t seen[16];
     u64 b;
-    const road_t *R = road_of(cells, &b, &length);
+    memcpy(seen, cells, 16);
+    const road_t *R = road_of(seen, &b, &length);
     if (!R)
         return -1;
     if (m->road != R->goal) {
