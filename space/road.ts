@@ -1,5 +1,5 @@
 /**
- * The part of the network for the road to one big tile, a 32768 or a 65536, as in native/chain.h, for a web page. It says
+ * The part of the network for the road to one big tile, a 16384, 32768 or 65536, as in native/chain.h, for a web page. It says
  * how likely it is to get there.
  *
  * On the road to a 32768 the board holds a 16384, then an 8192 too, then a 4096 and so on: a chain, each half the one
@@ -40,6 +40,30 @@ export function chainOf(b: Uint8Array, goal: number): number {
   let length = 0;
   for (; length < longest(goal) && there[goal - 1 - length]; length++) if (there[goal - 1 - length]! > 1) return 0;
   return length;
+}
+
+/**
+ * The goal of the road that leads to the next tile a board needs, or 0 if there is none. `from` says how long the chain has
+ * to be on the road to a goal, or nothing if that road isn't there. `seen` becomes the board as that road gets to see it.
+ *
+ * With 32768 4096 2048 1024 the next thing to make is an 8192, and the road to a 32768 does just that from 16384 4096
+ * 2048 1024 on. So if the road for the largest tile can't help, a shorter one sees the tiles above the first gap halved.
+ */
+export function roadOf(b: Uint8Array, from: (goal: number) => number | undefined, seen: Uint8Array): number {
+  const there = new Uint8Array(18);
+  let top = 0;
+  seen.set(b);
+  for (let k = 0; k < 16; k++) there[b[k]!]!++, (top = Math.max(top, b[k]!));
+  for (; top; top--) {
+    if (chainOf(seen, top + 1) >= (from(top + 1) ?? Infinity)) return top + 1;
+    let gap = top;
+    while (gap && there[gap] === 1) gap--;
+    if (!gap || there[gap]) return 0; // nothing to halve, or two that are about to merge
+    there.fill(1, gap, top);
+    there[top] = 0;
+    for (let k = 0; k < 16; k++) if (seen[k]! > gap) seen[k]!--;
+  }
+  return 0;
 }
 
 /** the cells of every row and column, in the order in which their tiles arrive, for each move: up, right, down, left */
@@ -98,7 +122,8 @@ export class Road {
   /** the chance that the last board has */
   chance = 0;
   private tables: readonly Table[] = [];
-  private readonly from: number; // how long the chain has to be before this plays
+  /** how long the chain has to be before this plays */
+  readonly from: number;
   private readonly longest: number;
   // for each length of the chain
   private readonly weights: Int16Array[] = [];
@@ -131,7 +156,7 @@ export class Road {
     for (let w = this.from, start = 0; w <= this.longest; w++) this.weights[w] = all.subarray(start, (start += stageSize(this.goal, w)));
   }
 
-  /** The move for a board whose largest tile is half the goal, or -1 if it isn't on this road yet. Sets `chance`. */
+  /** The move for a board as roadOf() shows it, or -1 if it isn't on this road yet. Sets `chance`. */
   choose(cells: Uint8Array, tables: readonly Table[]): number {
     const { start, after } = this, length = chainOf(cells, this.goal);
     this.tables = tables;

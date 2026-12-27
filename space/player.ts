@@ -8,7 +8,7 @@
  */
 import { Table } from "./endgame.ts";
 import { Network, turned } from "./network.ts";
-import type { Road } from "./road.ts";
+import { type Road, roadOf } from "./road.ts";
 
 const HALVE_FROM = 14; // a 16384
 const FOLLOW = 0.1; // the least chance at which the tables' move is worth making
@@ -84,6 +84,7 @@ export class Player {
   byTable = false;
 
   // room to work in
+  private readonly seen = new Uint8Array(16);
   private readonly after = boards(4);
   private readonly points = [0, 0, 0, 0];
   private readonly next = new Uint8Array(16);
@@ -105,7 +106,7 @@ export class Player {
       for (let d = 0; d < 4; d++) if (points[d]! >= 0 && (best < 0 || points[d]! > points[best]!)) best = d;
       return best;
     }
-    const road = this.roads[largest(b) + 1], along = road?.choose(b, this.tables) ?? -1;
+    const road = this.roads[roadOf(b, (goal) => this.roads[goal]?.from, this.seen)], along = road?.choose(this.seen, this.tables) ?? -1;
     const known = this.tableMove(b, wall, along < 0 ? FOLLOW : Math.max(OPTIMISM * road!.chance, Number.MIN_VALUE));
     if (known >= 0) {
       this.byTable = true;

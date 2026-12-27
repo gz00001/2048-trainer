@@ -13,7 +13,7 @@ import { move as moveInCore } from "../src/core/board.ts";
 import { Table } from "../space/endgame.ts";
 import { type Part, turned } from "../space/network.ts";
 import { Player, largest, move } from "../space/player.ts";
-import { FIRST, Road, longest, stageSize } from "../space/road.ts";
+import { FIRST, Road, longest, roadOf, stageSize } from "../space/road.ts";
 import { writePieces } from "../space/squeeze.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -169,7 +169,7 @@ function networkFile(name: string, roads: RoadInFile[] | null): string {
 
 const packed = new Map<string, string>();
 /** the packed parts of a network that has learned nothing, with these roads */
-function nothing(goals: number[] | null = [15, 16]): string {
+function nothing(goals: number[] | null = [14, 15, 16]): string {
   const name = `nothing-${goals}`;
   if (!packed.has(name)) {
     const folder = join(work, name);
@@ -229,6 +229,29 @@ test("a road counts its weights as in the file, also those that nobody has learn
   starts[7] = 6;
   assert.ok(late.roads[11]!.choose(starts, []) >= 0);
   near(late.roads[11]!.chance, chance(0));
+
+  // a road also helps on the way to larger tiles. The same boards as in native/check.c, with roads to a 1024 and a 32768
+  const seen = new Uint8Array(16), cells = (digits: string) => Uint8Array.from(digits, (digit) => parseInt(digit, 17));
+  for (const [there, goal, as = there] of [
+    ["edcb010203000000", 15],
+    ["fdcb010203000000", 15, "edcb010203000000"],
+    ["fecb010203000000", 15, "edcb010203000000"],
+    ["fedb010203000000", 15, "edcb010203000000"],
+    ["fecba10203000000", 15, "edcba10203000000"],
+    ["fed0a10203000000", 10, "9870610203000000"],
+    ["eecb010203000000", 0],
+    ["fddb010203000000", 0],
+    ["fdcbb10203000000", 0],
+    ["9876010203000000", 10],
+    ["f987610203000000", 10, "9876510203000000"],
+    ["a876010203000000", 10, "9876010203000000"],
+    ["b876010203000000", 10, "9876010203000000"],
+    ["gdcb010203000000", 15, "edcb010203000000"], // with a 65536
+    ["0000000000000021", 0],
+  ] as [string, number, string?][]) {
+    assert.equal(roadOf(cells(there), (to) => (to === 10 || to === 15 ? FIRST : undefined), seen), goal, there);
+    if (goal) assert.deepEqual(seen, cells(as), there);
+  }
 });
 
 /** The page's own scripts with only as much of a browser around them as they use. `frame` draws one picture. */
@@ -363,8 +386,8 @@ test("the bot plays the original on the web page, and the visitor can take over"
     who.game.grid.cells[at.x][at.y] = tile ? vm.runInContext(`new Tile({ x: ${at.x}, y: ${at.y} }, ${2 ** tile})`, who.context) : null;
   });
   const nearly = [14, 13, 12, 11, 10, 9, 8, 7, 1, 2, 0, 0, 0, 0, 0, 0], nearly65536 = [15, 14, 13, 12, 11, 10, 9, 8, 1, 2, 0, 0, 0, 0, 0, 0];
-  /** how often the parts for the roads to a 32768 and a 65536 have been downloaded */
-  const roads = (who = visitor) => [3, 4].map((p) => who.asked.filter((file) => file === `/bot/network-${p}-0.bin`).length);
+  /** how often the parts for the roads to a 16384, a 32768 and a 65536 have been downloaded */
+  const roads = (who = visitor) => [3, 4, 5].map((p) => who.asked.filter((file) => file === `/bot/network-${p}-0.bin`).length);
   const playFrom = async (tiles: number[]) => {
     await until("a new game", () => !visitor.game.over);
     put(visitor, tiles);
@@ -372,16 +395,16 @@ test("the bot plays the original on the web page, and the visitor can take over"
     await until("playing on", () => visitor.moves() > stopped + 5);
   };
   await until("a new game", () => !visitor.game.over);
-  assert.deepEqual(roads(), [0, 0]);
+  assert.deepEqual(roads(), [0, 0, 0]);
   await playFrom(nearly);
-  assert.deepEqual(roads(), [1, 0]);
-  // the one to a 65536 only once there is a 32768. Both of them at once would take too much memory, but going back to the
-  // first one takes no download
+  assert.deepEqual(roads(), [1, 1, 0]);
+  // the one to a 65536 only once there is a 32768. All of them at once would take too much memory, but going back to the
+  // other two takes no download
   await playFrom(nearly65536);
-  assert.deepEqual(roads(), [1, 1]);
+  assert.deepEqual(roads(), [1, 1, 1]);
   await playFrom(nearly);
   await playFrom(nearly65536);
-  assert.deepEqual(roads(), [1, 1]);
+  assert.deepEqual(roads(), [1, 1, 1]);
 
   // meanwhile the page says how far the table is, and then plays with it
   visitor.makers[9]!.onmessage({ data: { share: 0.43 } });
@@ -394,7 +417,7 @@ test("the bot plays the original on the web page, and the visitor can take over"
   await until("playing on with the table", () => visitor.moves() > before + 5);
 
   // a phone, a computer with little memory, and one where the page crashed the last time play without the table. And if
-  // the part for the road can't be loaded, the bot plays without that too
+  // the parts for the roads can't be loaded, the bot plays without those too
   const start = async (page: string, tiles: number[], kind: Parameters<typeof open>[2], download = (file: string) => new Response(readFileSync(file))) => {
     const other = open(page, download, kind);
     put(other, tiles);
@@ -404,15 +427,15 @@ test("the bot plays the original on the web page, and the visitor can take over"
     return roads(other);
   };
   for (const kind of [{ fine: false, memory: undefined }, { memory: 4 }, { note: "making" }])
-    assert.deepEqual(await start(page, nearly, kind, (file) => (/network-3/.test(file) ? new Response("", { status: 404 }) : new Response(readFileSync(file)))), [1, 0]);
+    assert.deepEqual(await start(page, nearly, kind, (file) => (/network-[34]/.test(file) ? new Response("", { status: 404 }) : new Response(readFileSync(file)))), [1, 1, 0]);
 
-  // a page from a network without a road to a 65536, or from one without any, never asks for what isn't there
-  for (const [goals, downloaded] of [[[15], [1, 0]], [null, [0, 0]]] as const) {
+  // a page from a network with only the road to a 32768, or without any, never asks for what isn't there
+  for (const [goals, downloaded] of [[[15], [1, 0, 0]], [null, [0, 0, 0]]] as const) {
     const less = join(work, `page-${goals}`), phone = { fine: false };
     execFileSync(process.execPath, [join(root, "space", "make-page.mjs"), original, nothing(goals && [...goals]), less]);
     assert.doesNotMatch(readFileSync(join(less, "index.html"), "utf8"), /If it makes a 32768/);
     assert.deepEqual(await start(less, nearly, phone), downloaded);
-    assert.deepEqual(await start(less, nearly65536, phone), [0, 0]);
+    assert.deepEqual(await start(less, nearly65536, phone), downloaded);
   }
 });
 
@@ -479,10 +502,12 @@ test("the small network makes the same moves as the program in C", { skip: nativ
   read(player, join(work, "small"));
 
   let same = 0, all = 0, top = 0;
+  const seen = new Uint8Array(16);
   const along: Record<number, { all: number; same: number }> = { 10: { all: 0, same: 0 }, 11: { all: 0, same: 0 } };
   // games from an empty board, from large tiles, and several from where the two roads begin
   const games = ["", "", "1".padStart(16, "0"), "dcb9000000000012", "edca100000000000", "edcb000000000100", "bcde010000000000", "e000d000c0001b00"];
   for (let n = 0; n < 4; n++) games.push("9876000000000012", "6789000000000100", "a987000000000100", "789a010000000000");
+  games.push("a876000000000012", "b987600000000100", "6789000b00000100"); // the shorter road helps on the way to larger tiles
   const plan = games.map((board, i) => {
     writeFileSync(join(work, `start-${i}.txt`), board + "\n");
     return `--games 1 --seed ${i + 1}${board && ` --start ${join(work, `start-${i}.txt`)}`}\n`;
@@ -497,8 +522,8 @@ test("the small network makes the same moves as the program in C", { skip: nativ
     const board = Uint8Array.from({ length: 16 }, (_, k) => parseInt(lines[i - 1]![3]![15 - k]!, 17));
     top = Math.max(top, largest(board));
     all++;
-    const goal = largest(board) + 1, agree = +("urdl"[player.choose(board)] === lines[i]![2]);
-    if (player.roads[goal] && player.roads[goal].choose(board, []) >= 0) along[goal]!.all++, (along[goal]!.same += agree);
+    const agree = +("urdl"[player.choose(board)] === lines[i]![2]), goal = roadOf(board, (to) => player.roads[to]?.from, seen);
+    if (goal) along[goal]!.all++, (along[goal]!.same += agree);
     same += agree;
   }
   const result = `${same} of ${all} moves, up to a ${2 ** top}, and on the roads ${JSON.stringify(along)}`;

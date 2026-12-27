@@ -7,7 +7,7 @@
  * rounding, which is within the luck of so many games. That leaves about a tenth of the file.
  *
  * The network is packed in parts, so that the game can start with the first: the three sets of tables, and then one part
- * for each road in the file, to a 32768 or a 65536 (road.ts). A part comes in pieces, network-PART-PIECE.bin, and
+ * for each road in the file, to a 16384, a 32768 or a 65536 (road.ts). A part comes in pieces, network-PART-PIECE.bin, and
  * network.json says how many there are of each, for make-page.mjs.
  *
  * What there is of a road:
