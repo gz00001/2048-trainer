@@ -17,6 +17,8 @@
  * --tables      how many GB the exact endgame tables for those may take (default 0.75, 0 is none)
  * --alpha       how strongly it learns (default 1). For the last rounds before every save it learns more gently, because
  *               at full strength it keeps overshooting: --settle 0 leaves that out
+ * --steps       ROUND:STRENGTH,... from this round on it learns with this part of --alpha, for good: 400:0.1,1800:0.03.
+ *               Without it, going back to full strength after a save undoes what the gentle rounds had won
  *
  * It plays practice games against itself and learns from each one: whole games, and for the last part of the network the
  * way to a 16384, a 32768 and a 65536 in pieces (late.h). After every round it plays the same whole games as a test, without
@@ -77,6 +79,11 @@ static int threads = 3, ntest = 2000, nlook = 400;
 static double max_temp = 70, save_hours = 2, round_moves = 250e6, late_part = 0.5, gigabytes = 0.75;
 static float full_alpha = 1, alpha = 1, lambda = 0.5;
 static bool settles = true;
+static struct {
+    int round;
+    float part;
+} steps[16];
+static int nsteps;
 static int goals[MAX_ROADS] = {14, 15, 16}, ngoals = 3;
 
 static worker_t *workers;
@@ -595,7 +602,7 @@ static bool run_test(const char *name)
     else if (moves == moves_at_test)
         say("round %d, without practice: %s, %s%s", t.round, points(t.avg), against, tiles);
     else
-        say("round %d: %s, %s%s (%s moves/s%s)", t.round, points(t.avg), against, tiles, points(speed), alpha < full_alpha ? ", settling" : "");
+        say("round %d: %s, %s%s (%s moves/s%s)", t.round, points(t.avg), against, tiles, points(speed), alpha < full_alpha ? ", learning gently" : "");
     for (int i = 0; i < nlate; i++) {
         char text[500];
         report_late(&late[i], text, sizeof text);
@@ -626,11 +633,31 @@ static const float GENTLE[] = {0.03f, 0.1f, 0.1f};
 #define NGENTLE 3
 static float strength(double hours_a_round)
 {
+    float part = 1;
+    for (int i = 0; i < nsteps && steps[i].round <= round_now; i++)
+        part = steps[i].part;
+    if (part < 1)
+        return full_alpha * part;
     if (!settles || hours_a_round <= 0 || save_hours <= 2 * NGENTLE * hours_a_round) /* too few rounds for both */
         return full_alpha;
     const double left = (save_hours - (now_ms() - last_save) / 3600e3) / hours_a_round;
     const int rounds = left > 1.1 ? (int)(left - 1.1) + 1 : 1; /* from now to the save, see main() */
     return rounds <= NGENTLE ? full_alpha * GENTLE[rounds - 1] : full_alpha;
+}
+
+/* the text of --steps; false if it isn't rounds that go up, each with a strength from 0 to 1 */
+static bool read_steps(const char *text)
+{
+    for (int used; nsteps < (int)(sizeof steps / sizeof *steps); text++, nsteps++) {
+        if (sscanf(text, "%d:%f%n", &steps[nsteps].round, &steps[nsteps].part, &used) != 2)
+            return false;
+        if (!(steps[nsteps].part > 0 && steps[nsteps].part <= 1) || (nsteps && steps[nsteps].round <= steps[nsteps - 1].round))
+            return false;
+        text += used;
+        if (*text != ',')
+            return nsteps++, !*text;
+    }
+    return false;
 }
 
 static atomic_bool tables_wanted; /* and not there yet */
@@ -661,6 +688,12 @@ int main(int argc, char **argv)
         else if (!strcmp(k, "--look-games")) nlook = atoi(v);
         else if (!strcmp(k, "--alpha")) alpha = full_alpha = atof(v);
         else if (!strcmp(k, "--settle")) settles = atoi(v);
+        else if (!strcmp(k, "--steps")) {
+            if (!read_steps(v)) {
+                fprintf(stderr, "wrong --steps %s: it goes like 400:0.1,1800:0.03\n", v);
+                return 2;
+            }
+        }
         else if (!strcmp(k, "--late")) late_part = atof(v);
         else if (!strcmp(k, "--tables")) gigabytes = atof(v);
         else if (!strcmp(k, "--head-start")) head_start = atof(v);
