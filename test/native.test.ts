@@ -181,15 +181,20 @@ test("the trainer trains, reports, pauses, saves and carries on", opts, async ()
 test("the trainer tests a network looking ahead before it saves it, and keeps the newest unless it is clearly worse", opts, async () => {
   const dir = join(work, "ahead"), run = join(work, "ahead-run"), read = (file: string) => JSON.parse(readFileSync(file, "utf8"));
   mkdirSync(run);
-  const start = () => {
-    const p = spawn(build("train"), ["--dir", dir, "--status", join(run, "status.json"), "--threads", "2", "--round", "0.5", "--test-games", "40", "--look-games", "40", "--save-hours", "0", "--max-temp", "200", "--tables", "0"]);
+  const start = (hours = "0") => {
+    const p = spawn(build("train"), ["--dir", dir, "--status", join(run, "status.json"), "--threads", "2", "--round", "0.5", "--test-games", "40", "--look-games", "40", "--save-hours", hours, "--max-temp", "200", "--tables", "0"]);
     let said = "";
     p.stdout.on("data", (d) => (said += d));
     const ended = new Promise<number | null>((done) => p.on("exit", done));
     return { said: () => said, stop: () => (p.kill("SIGTERM"), ended) };
   };
   const ahead = (said: string) => [...said.matchAll(/looking one tile ahead: ([\d,]+) \+- [\d,]+/g)].map((m) => Number(m[1]!.replaceAll(",", "")));
-  let t = start();
+  // stopped before the first of those tests: it is the best network there is
+  let t = start("2");
+  await until("a round", () => /round 1:/.test(t.said()));
+  assert.equal(await t.stop(), 0);
+  assert.ok(existsSync(join(dir, "best.net")), "the first save is the best network so far");
+  t = start();
   await until("four saves", () => (t.said().match(/saved everything/g) ?? []).length >= 4, 60_000);
   assert.equal(await t.stop(), 0);
   const tests = read(join(run, "history.json")), { look } = read(join(run, "status.json"));

@@ -48,6 +48,13 @@ static inline test_t *last_plain(void) /* the last test that doesn't look ahead,
             return &tests[i];
     return NULL;
 }
+static inline bool some_kept(void) /* there is a best network */
+{
+    for (int i = 0; i < tests_made; i++)
+        if (tests[i].best & KEPT)
+            return true;
+    return false;
+}
 static inline bool beats_kept(void)
 {
     const test_t *last = last_plain();

@@ -384,8 +384,10 @@ static void save(void)
     write_status();
     double start = seconds();
     u64 size = 0;
-    /* a network that has practised since the test that looks ahead isn't the one that was tested */
-    const bool better = nlook ? tests_made && tests[tests_made - 1].best & LOOKED && tests[tests_made - 1].moves == moves && worth_keeping() : beats_kept();
+    /* A network that has practised since the test that looks ahead isn't the one that was tested. But any network is better
+     * than none. */
+    const bool looked = tests_made && tests[tests_made - 1].best & LOOKED && tests[tests_made - 1].moves == moves;
+    const bool better = looked ? worth_keeping() : nlook && some_kept() ? false : beats_kept();
     if (better)
         last_plain()->best |= KEPT;
     bool ok = write_net(latest_file, &size);
@@ -743,13 +745,10 @@ int main(int argc, char **argv)
             return 1;
         }
     }
-    bool known_as_kept = false;
-    for (int i = 0; i < tests_made; i++)
-        known_as_kept |= tests[i].best & KEPT;
     moves_at_test = moves;
     if (!tests_made)
         run_test("testing the start");
-    else if (!known_as_kept) {
+    else if (!some_kept()) {
         /* Parts of it were put together, so no test says how well it plays, and the next round would become the best network
          * even if it is worse. So this counts as a round without practice, with the tables that later tests have too. */
         while (atomic_load(&tables_wanted) && !stopping) {
