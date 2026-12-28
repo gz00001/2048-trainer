@@ -232,12 +232,23 @@ static void check_learning(void)
     OK(fabs(sum / sum_want - 1) < 0.01, "the value reaches %f, not %f", sum, sum_want);
 }
 
+/* a weight, frozen or not */
+static bool of_the_end(u32 i) { return i >= sets[3].at ? i < sets[4].at : i >= sets[3].small && i < sets[4].small; }
+static void put_weight(u32 i, float w)
+{
+    if (of_the_end(i))
+        frozen[frozen_at(i)] = w;
+    else
+        cells[i].w = w;
+}
 /* The network's own move. In play it gets to see large tiles halved, and the points to go with them. In practice it sees the
- * board as it is. */
+ * board as it is, and the game is over once there is a 16384. */
 static void check_network_move(bool practice)
 {
+    int ends = 0;
+    room_for_the_end();
     for (int n = 0; n < 200000; n++) {
-        const u64 b = some_board(n % 16);
+        const u64 b = some_board(practice && n % 16 > 13 ? 13 : n % 16);
         const int known = n / 16 % 4; /* the move whose weights know something */
         u64 after[4];
         int reward[4], best = -1, fresh, score;
@@ -248,20 +259,74 @@ static void check_network_move(bool practice)
             if (reward[d] >= 0)
                 look_up(practice ? after[d] : halved_fast(after[d]), ix[d]);
         for (int i = 0; i < LOOKUPS && reward[known] >= 0; i++)
-            cells[ix[known][i]].w = (float)(next_random64(&seed) % 1000) - 400;
+            put_weight(ix[known][i], (float)(next_random64(&seed) % 1000) - 400);
         for (int d = 0; d < 4; d++) {
             if (reward[d] < 0)
                 continue;
             slow_move(practice ? b : halved_fast(b), d, &score);
-            v[d] = score + value(ix[d], &fresh);
+            v[d] = score;
+            if (practice && max_tile(after[d]) == 14)
+                for (int i = 0; i < LOOKUPS; i++)
+                    v[d] += frozen[frozen_at(ix[d][i])] != 0 ? frozen[frozen_at(ix[d][i])] : inherited(ix[d][i]);
+            else
+                v[d] += value(ix[d], &fresh);
             if (best < 0 || v[d] > top)
                 top = v[d], best = d;
         }
         const int got = practice ? practice_move(after, reward) : network_move(b, after, reward);
         OK(got == best, "%016llx in %s: move %d, not %d", (long long)b, practice ? "practice" : "play", got, best);
+        ends += best == known && practice && max_tile(after[best]) == 14;
         for (int i = 0; i < LOOKUPS && reward[known] >= 0; i++)
-            cells[ix[known][i]] = (cell_t){0, 0, 0};
+            put_weight(ix[known][i], 0);
     }
+    OK(!practice || ends > 50, "only %d of these moves made a 16384", ends);
+}
+/* a practice game, move by move: it is over when nothing moves any more, or with the first 16384 */
+static void check_practice(void)
+{
+    static const struct { u64 board; bool over, made; } on[] = {
+        {0x0000000000000021, false, false},
+        {0x1212212112122121, true, false},  /* full, and nothing can move */
+        {0x00000000000000dd, true, true},   /* up and down don't join them, left and right do */
+        {0xddddccccbbbbaaaa, true, true},
+        {0x000000000000cc00, false, false},
+    };
+    u64 boards[8];
+    float rewards[8], end;
+    for (size_t i = 0; i < sizeof on / sizeof *on; i++)
+        for (int n = 0; n < 50; n++) {
+            u64 b = on[i].board;
+            int length = 3;
+            end = -1;
+            if (on[i].made) { /* sure that it joins them: it is worth more points than anything else here */
+                const bool more = practice_step(&b, boards, rewards, &length, &end, &seed);
+                int points = 0, ends = 0;
+                for (int k = 0; k < 16; k++)
+                    ends += at(b, k) == 14;
+                OK(!more && length == 3 && ends, "%016llx: the game goes on after a 16384", (long long)on[i].board);
+                for (int d = 0; d < 4; d++) { /* the new tile is on the board already, but isn't part of what it is worth */
+                    int score;
+                    const u64 after = slow_move(on[i].board, d, &score);
+                    points |= max_tile(after) == 14 && fabsf(end - score - end_value(after)) < 1;
+                }
+                OK(points, "%016llx ends with %f", (long long)on[i].board, end);
+                continue;
+            }
+            const bool more = practice_step(&b, boards, rewards, &length, &end, &seed);
+            OK(more == !on[i].over, "%016llx: is the game over?", (long long)on[i].board);
+            OK(more ? length == 4 : length == 3 && end == 0 && b == on[i].board, "%016llx: %d boards, the end is worth %f", (long long)on[i].board, length, end);
+        }
+    /* what the end was worth reaches the boards before it */
+    const u64 game[] = {0x21, 0x132};
+    const float gains[] = {4, 8};
+    u32 ix[2][LOOKUPS];
+    int fresh;
+    for (int n = 0; n < 2000; n++)
+        learn_game(game, gains, 2, 50000, 0.1f, 0.5f, &seed);
+    for (int i = 0; i < 2; i++)
+        look_up(game[i], ix[i]);
+    OK(fabsf(value(ix[1], &fresh) - 50000) < 50 && fabsf(value(ix[0], &fresh) - 50008) < 50, "the boards before the end are worth %f and %f", value(ix[0], &fresh), value(ix[1], &fresh));
+    forget_all();
 }
 
 /* The endgame tables against the same chances worked out the slow way: for making 8 and 16, where that is quick, and
@@ -564,7 +629,7 @@ static void check_files(void)
         u32 bits;
         memcpy(&bits, &size, 4);
         *c = (cell_t){w, bits >> 16, (int16_t)((int)(z >> 40 & 0xffff) % 65535 - 32767)};
-        n++;
+        n += where[i] < sets[0].at ? where[i] < sets[3].small : where[i] < sets[3].at;
     }
     for (int i = 0; i < N; i++)
         was[i] = cells[where[i]];
@@ -598,8 +663,11 @@ static void check_files(void)
     tests[1] = (test_t){.at = 2, .moves = 99, .avg = 1000.25, .round = 1, .reach = {1, 0.5}};
     tests_made = 2, round_now = 7, moves = 123456789012, games = 345, done_in_round = 6.5, unknown = 320000;
     u64 size = 0, again;
+    _Float16 *const room = frozen;
+    frozen = NULL; /* from the trainer that still played on after a 16384 */
     OK(write_net(file, &size), "can't write %s: %s", file, strerror(errno));
-    OK(size < n * 7 + 40000 * 530 + 2 * N * 540ll, "the file has %lld bytes for %zu weights", (long long)size, n);
+    frozen = room;
+    OK(size < N * 7 + 40000 * 530 + 2 * N * 540ll, "the file has %lld bytes for %zu weights", (long long)size, n);
 
     for (int round = 0; round < 2; round++) { /* loaded as it is, then after a save that failed halfway */
         if (round) {
@@ -621,6 +689,13 @@ static void check_files(void)
         OK(tests[0].avg == 1234.5 && tests[0].best && tests[1].moves == 99 && tests[1].reach[1] == 0.5 && !tests[1].best, "the tests are wrong");
         for (int i = 0; i < N; i++) {
             const cell_t *c = &cells[where[i]], *o = &was[i];
+            if (where[i] < sets[0].at ? where[i] >= sets[3].small : where[i] >= sets[3].at) {
+                /* practice ends before it gets there: those for a 16384 are kept in 2 bytes, the others are gone */
+                OK(!c->w && !c->a && !c->r, "weight %u can still learn", where[i]);
+                if (of_the_end(where[i]))
+                    OK(fabsf((float)frozen[frozen_at(where[i])] / o->w - 1) < 0.001f || fabsf(o->w) < 0.1f, "weight %u is frozen at %f, not %f", where[i], (float)frozen[frozen_at(where[i])], o->w);
+                continue;
+            }
             OK(c->w == o->w, "weight %u is %f, not %f", where[i], c->w, o->w);
             OK(fabsf(size_of(c) / size_of(o) - 1) < 0.14, "weight %u has seen errors of %g, not %g", where[i], size_of(c), size_of(o));
             OK(abs(c->r - o->r) < 280, "weight %u learns at %d, not %d", where[i], c->r, o->r);
@@ -687,37 +762,60 @@ static void check_files(void)
     unknown = 0;
 }
 
-/* Only practice looks at the tables for boards with a 16384 or more. The player gives their memory back, and nothing else. */
-static void check_unused(void)
+/* What a board with a new 16384 is worth is frozen, and stays the same through any number of saves. The player doesn't need
+ * it: its large tiles are halved. */
+static void check_the_end(void)
 {
-    enum { N = 1000 };
-    static u32 where[N];
-    static cell_t was[N];
-    for (int only = 0; only < 3; only++) { /* a large pattern, a small one, or all sorts */
-        for (int i = 0; i < N; i++) {
-            const set_t *S = &sets[next_random64(&seed) % nsets];
-            const bool large = only == 2 ? i % 2 : !only;
-            where[i] = large ? S->at + next_random64(&seed) % ((size_t)S->tab * LARGE) : S->small + next_random64(&seed) % (SMALL << 16);
-            const float size = exp2f(next_random64(&seed) % 40);
-            u32 bits;
-            memcpy(&bits, &size, 4);
-            cells[where[i]] = (cell_t){i + 1, bits >> 16, i - 500};
-        }
-        for (int i = 0; i < N; i++)
-            was[i] = cells[where[i]];
-        drop_unused();
-        for (int i = 0; i < N; i++) {
-            const cell_t *c = &cells[where[i]];
-            int s = 0;
-            while (s + 1 < nsets && (where[i] < sets[0].at ? where[i] >= sets[s + 1].small : where[i] >= sets[s + 1].at))
-                s++;
-            if (sets[s].from >= 14)
-                OK(!c->w && !c->a && !c->r, "weight %u is still there", where[i]);
-            else
-                OK(!memcmp(c, &was[i], sizeof *c), "weight %u is another", where[i]);
-        }
-        forget_all();
+    enum { N = 300 };
+    static const char file[] = "check-end.net";
+    static u64 boards[N];
+    static float was[N];
+    u64 size;
+    int fresh;
+    _Float16 *const room = frozen;
+    forget_all();
+    frozen = NULL; /* as in the trainer that still played on */
+    for (int i = 0; i < N;) {
+        u32 ix[LOOKUPS];
+        const u64 b = some_board(14);
+        if (max_tile(b) != 14)
+            continue;
+        boards[i++] = b;
+        look_up(b, ix);
+        for (int k = 0; k < LOOKUPS; k += 1 + next_random64(&seed) % 3) /* some of them, the others are inherited */
+            cells[ix[k]] = (cell_t){(int)(next_random64(&seed) % 20000) - 7000.5f, 0x4400, 77};
+        look_up(halved_fast(b), ix);
+        for (int k = 0; k < LOOKUPS; k++)
+            cells[ix[k]] = (cell_t){(int)(next_random64(&seed) % 20000) - 7000.5f, 0x4400, 77};
     }
+    for (int i = 0; i < N; i++) {
+        u32 ix[LOOKUPS];
+        look_up(boards[i], ix);
+        was[i] = value(ix, &fresh);
+    }
+    tests_made = 0;
+    OK(write_net(file, &size), "can't write %s", file);
+    frozen = room;
+    for (int save = 0; save < 3; save++) {
+        forget_all();
+        OK(read_net(file, true) == 1, "can't read it");
+        for (int i = 0; i < N; i++) {
+            OK(fabsf(end_value(boards[i]) - was[i]) < 104 * 8, "save %d: %016llx is worth %f, not %f", save, (long long)boards[i], end_value(boards[i]), was[i]);
+            if (!save)
+                was[i] = end_value(boards[i]);
+            OK(end_value(boards[i]) == was[i], "save %d: %016llx is worth something else", save, (long long)boards[i]);
+        }
+        OK(write_net(file, &size), "can't write it again");
+    }
+    forget_all();
+    frozen = NULL;
+    OK(read_net(file, false) == 1 && !frozen, "the player gets weights that it never looks at");
+    for (size_t i = sets[3].at; i < ncells; i++)
+        OK(!cells[i].w && !cells[i].a, "the player gets weight %zu", i);
+    OK(learned() > N, "and it needs the others");
+    frozen = room;
+    forget_all();
+    unlink(file);
 }
 
 /* which road leads to the next tile that a board needs, and what that road gets to see */
@@ -792,7 +890,7 @@ static void check_progress(void)
             score += reward[best];
             b = spawn_fast(after[best], &seed);
         }
-        learn_game(boards, rewards, n, 1, 0.5f, &seed);
+        learn_game(boards, rewards, n, 0, 1, 0.5f, &seed);
         *(game < 100 ? &early : &late) += game < 100 ? score / 100.0 : game >= 1400 ? score / 100.0 : 0;
     }
     OK(late > 6000 && late > 3 * early, "averages %.0f points at first and %.0f later", early, late);
@@ -810,11 +908,12 @@ int main(void)
     check_learning();
     check_network_move(false);
     check_network_move(true);
+    check_practice();
     check_tables();
     check_best();
     check_best_ahead();
     check_files();
-    check_unused();
+    check_the_end();
     check_roads();
     check_progress();
     printf("all good\n");

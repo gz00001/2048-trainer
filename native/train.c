@@ -142,20 +142,16 @@ static void new_game(worker_t *w)
 
 static void practise(worker_t *w)
 {
-    u64 after[4];
-    int reward[4], d;
-    all_moves(w->board, after, reward);
-    d = w->length < LONGEST ? practice_move(after, reward) : -1;
-    if (d >= 0) {
-        w->boards[w->length] = after[d];
-        w->rewards[w->length++] = reward[d];
-        w->score += reward[d];
-        w->board = spawn_fast(after[d], &w->seed);
-        for (int i = 0; i < nlate && reward[d] >= 16; i++)
-            feed_whole_game(&late[i], w->board, &w->chain[i], &w->seed);
+    float end = 0;
+    const int before = w->length;
+    const bool more = before < LONGEST && practice_step(&w->board, w->boards, w->rewards, &w->length, &end, &w->seed);
+    const float points = more ? w->rewards[before] : end;
+    for (int i = 0; i < nlate && points >= 16; i++)
+        feed_whole_game(&late[i], w->board, &w->chain[i], &w->seed);
+    w->score += points; /* and what it still expects, if it ends with a 16384 */
+    if (more)
         return;
-    }
-    learn_game(w->boards, w->rewards, w->length, alpha, lambda, &w->seed);
+    learn_game(w->boards, w->rewards, w->length, end, alpha, lambda, &w->seed);
     atomic_fetch_add_explicit(&w->moves, w->length, memory_order_relaxed);
     atomic_fetch_add_explicit(&w->games, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&w->points, w->score, memory_order_relaxed);

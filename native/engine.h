@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdbool.h>
 #include <sys/mman.h>
 
 typedef uint64_t u64;
@@ -380,6 +381,52 @@ static inline float value(const u32 *ix, int *fresh)
 #endif
 }
 
+/* ---- the end of a practice game ----
+ * Practice stops at the first 16384. Play gets to see boards from there on with their large tiles halved, so practice
+ * would learn nothing that play looks up. What such a board is worth is frozen: the weights that practice had learned
+ * for boards with a 16384 when it still played on, in 2 bytes each. A weight that it doesn't have counts as the same
+ * one for an 8192, as everywhere. */
+#define END_AT 14
+static _Float16 *frozen; /* only the trainer has it */
+
+/* where the tables for those boards are among all of them, the small patterns' first */
+static inline const set_t *end_set(void) { return &sets[set_of[END_AT - 11]]; }
+static inline size_t frozen_count(void) { return (SMALL << 16) + (size_t)end_set()->tab * LARGE; }
+static inline bool is_frozen(size_t i)
+{
+    const set_t *S = end_set();
+    return i < sets[0].at ? i - S->small < SMALL << 16 : i - S->at < (size_t)S->tab * LARGE;
+}
+static inline size_t frozen_at(size_t i)
+{
+    const set_t *S = end_set();
+    return i < sets[0].at ? i - S->small : i - S->at + (SMALL << 16);
+}
+static void room_for_the_end(void)
+{
+    if (frozen)
+        return;
+    void *room = mmap(NULL, frozen_count() * sizeof *frozen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (room == MAP_FAILED) {
+        perror("no memory for the network");
+        exit(1);
+    }
+    frozen = room;
+}
+/* what a board after a move that made the first 16384 is worth */
+static float end_value(u64 b)
+{
+    u32 ix[LOOKUPS];
+    float sum = unknown;
+    look_up(b, ix);
+    for (int i = 0; i < LOOKUPS; i++) {
+        const float w = frozen ? (float)frozen[frozen_at(ix[i])] : 0;
+        sum += w != 0 ? w : inherited(ix[i]);
+    }
+    return sum;
+}
+static inline bool ends_practice(u64 after, int reward) { return reward >= 1 << END_AT && max_tile(after) >= END_AT; }
+
 /* the best of the moves with a reward, or -1: its points plus what the board after it is worth */
 static inline int best_by_value(const u64 after[4], const int reward[4], const int points[4])
 {
@@ -394,7 +441,7 @@ static inline int best_by_value(const u64 after[4], const int reward[4], const i
     for (int d = 0; d < 4; d++) {
         if (reward[d] < 0)
             continue;
-        float v = points[d] + value(ix[d], &fresh);
+        float v = points[d] + (ends_practice(after[d], points[d]) ? end_value(after[d]) : value(ix[d], &fresh));
         if (best < 0 || v > top)
             top = v, best = d;
     }
@@ -410,11 +457,32 @@ static inline int network_move(u64 board, const u64 after[4], const int reward[4
         small[d] = halved_fast(after[d]);
     return best_by_value(small, reward, points);
 }
-/* The same in practice, which sees the tiles as they are. That makes play misjudge a few moves: one that makes a 16384
+/* The same in practice, which sees the tiles as they are, up to the first 16384. That makes play misjudge a few moves: one that makes a 16384
  * looks 79,000 points better than making it one move later. But when practice halved them too, the average fell from
  * 380,000 to 350,000 and lower, in three different ways. Large boards are worth something else then, and while the
  * network learns that, the errors reach back to the start of every game. */
 static inline int practice_move(const u64 after[4], const int reward[4]) { return best_by_value(after, reward, reward); }
+
+/* One move of a practice game, which goes to boards[] and rewards[]. False if the game is over, and then *end is what
+ * its end is worth to the board before: nothing if no move is left, or the points for a 16384 and what comes after it. */
+static inline bool practice_step(u64 *board, u64 *boards, float *rewards, int *length, float *end, u64 *seed)
+{
+    u64 after[4];
+    int reward[4], d;
+    all_moves(*board, after, reward);
+    d = practice_move(after, reward);
+    *end = 0;
+    if (d < 0)
+        return false;
+    *board = spawn_fast(after[d], seed);
+    if (ends_practice(after[d], reward[d])) {
+        *end = reward[d] + end_value(after[d]);
+        return false;
+    }
+    boards[*length] = after[d];
+    rewards[(*length)++] = reward[d];
+    return true;
+}
 
 #ifdef WITH_NEON
 /* ---- learning ---- */
@@ -474,16 +542,16 @@ static inline float learn_board(cell_t *cells, const u32 *ix, float err, float a
 }
 
 /* Learn from a finished game, last board first: a board is worth the next move's reward plus the value of the board
- * after that, and the last one nothing. With lambda above 0, part of the later errors is passed on directly.
+ * after that, and the last one what practice_step() says about the end. With lambda above 0, part of the later errors is passed on directly.
  * Returns the sum of the squared errors. */
-static inline double learn_game(const u64 *boards, const float *rewards, int n, float alpha, float lambda, u64 *seed)
+static inline double learn_game(const u64 *boards, const float *rewards, int n, float end, float alpha, float lambda, u64 *seed)
 {
     enum { AHEAD = 3 }; /* boards ahead to load weights for */
     u32 ring[4][LOOKUPS];
     u64 r1 = next_random64(seed), r2 = next_random64(seed);
     uint32x4_t rnd = {(u32)r1 | 1, (r1 >> 32) | 1, (u32)r2 | 1, (r2 >> 32) | 1};
     double squares = 0;
-    float target = 0;
+    float target = end;
     for (int t = n - 1; t >= 0 && t > n - 1 - AHEAD; t--) {
         look_up(boards[t], ring[t & 3]);
         fetch(ring[t & 3]);

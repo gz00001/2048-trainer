@@ -182,6 +182,19 @@ static void unsqueeze_rate(const unsigned char in[2], cell_t *c)
 /* a road's weight in steps of 1/FINE */
 static int16_t in_steps(float w) { return lrintf(fminf(fmaxf(w * FINE, -32767), 32767)); }
 
+/* A block of the general part's weights, with those for the end of a practice game out of `frozen`. In the file they look
+ * like any other weight, with next to nothing that they have learned from. */
+static const cell_t *with_frozen(const cell_t *all, size_t at, size_t n, cell_t *room)
+{
+    if (!frozen || (!is_frozen(at) && !is_frozen(at + n - 1)))
+        return &all[at];
+    for (size_t i = 0; i < n; i++) {
+        const float w = is_frozen(at + i) ? (float)frozen[frozen_at(at + i)] : 0;
+        room[i] = is_frozen(at + i) ? (cell_t){.w = w, .a = w != 0} : all[at + i];
+    }
+    return room;
+}
+
 /* The weights that aren't what they are in a network that knows nothing, and a block with the number ~0 to end them. For
  * a road that is `rest`, which differs from stage to stage. */
 static void put_weights(file_t *f, const cell_t *all, size_t count, const road_t *R)
@@ -189,11 +202,13 @@ static void put_weights(file_t *f, const cell_t *all, size_t count, const road_t
     const int size = R ? 2 : 4;
     size_t next = R ? R->sets[FIRST].at : count; /* where the next stage starts */
     int length = FIRST - 1, rest = 0;
+    static cell_t room[BLOCK];
     for (size_t at = 0; at < count && !f->failed; at += BLOCK) {
         u64 which[BLOCK / 64] = {0}, any = 0;
         size_t n = count - at < BLOCK ? count - at : BLOCK;
+        const cell_t *now = R ? &all[at] : with_frozen(all, at, n, room);
         for (size_t i = 0; i < n; i++) {
-            const cell_t *c = &all[at + i];
+            const cell_t *c = &now[i];
             if (at + i == next) {
                 rest = in_steps(R->rest[++length]);
                 next = length < longest(R) ? R->sets[length + 1].at : count;
@@ -207,7 +222,7 @@ static void put_weights(file_t *f, const cell_t *all, size_t count, const road_t
         put(f, &block, sizeof block);
         put(f, which, sizeof which);
         for (size_t i = 0; i < n; i++) {
-            const cell_t *c = &all[at + i];
+            const cell_t *c = &now[i];
             unsigned char out[6];
             if (!(which[i / 64] >> i % 64 & 1))
                 continue;
@@ -218,7 +233,8 @@ static void put_weights(file_t *f, const cell_t *all, size_t count, const road_t
     }
     put(f, &(u32){~0u}, 4);
 }
-/* to cells, or to a road's weights without how they learn */
+/* To cells, or to a road's weights without how they learn. Of the general part's for boards with a 16384 or more, the
+ * trainer only keeps those for the end of a practice game, frozen, and the player none (engine.h). */
 static bool get_weights(file_t *f, cell_t *to, int16_t *weights, size_t count, bool road)
 {
     const int size = road ? 2 : 4;
@@ -239,6 +255,15 @@ static bool get_weights(file_t *f, cell_t *to, int16_t *weights, size_t count, b
                 continue;
             if (at >= count || !get(f, in, size + 2))
                 return false;
+            if (!road && at >= (at < sets[0].at ? end_set()->small : end_set()->at)) {
+                float w;
+                memcpy(&w, in, 4);
+                if (frozen && is_frozen(at)) {
+                    _Float16 rounded = fminf(fmaxf(w, -65504), 65504);
+                    frozen[frozen_at(at)] = rounded == 0 && w != 0 ? copysignf(1e-7f, w) : rounded; /* 0 is a weight that it doesn't have */
+                }
+                continue;
+            }
             memcpy(&steps, in, 2);
             if (weights) {
                 weights[at] = steps;
@@ -335,28 +360,14 @@ static inline bool write_net(const char *path, u64 *size)
 static inline void forget_all(void)
 {
     madvise(cells, ncells * sizeof *cells, MADV_DONTNEED); /* all zeros again */
+    if (frozen)
+        madvise(frozen, frozen_count() * sizeof *frozen, MADV_DONTNEED);
     for (int goal = 0; goal <= 16; goal++)
         if (roads[goal]) {
             road_t *R = roads[goal];
             madvise(R->cells ? (void *)R->cells : (void *)R->weights, R->ncells * (R->cells ? sizeof *R->cells : sizeof *R->weights), MADV_DONTNEED);
             know_nothing(R);
         }
-}
-
-/* In play, boards with a 16384 or more are halved before anything is looked up. Only practice needs the tables for those
- * boards: give their memory back. */
-static inline void drop_unused(void)
-{
-    int first = 0;
-    while (first < nsets && sets[first].from < HALVE_FROM)
-        first++;
-    if (first == nsets)
-        return;
-    for (size_t i = sets[first].small; i < sets[0].at; i++)
-        cells[i] = (cell_t){0, 0, 0};
-    const uintptr_t page = sysconf(_SC_PAGESIZE), from = (uintptr_t)(cells + sets[first].at), whole = (from + page - 1) / page * page;
-    memset((void *)from, 0, whole - from);
-    madvise((void *)whole, (uintptr_t)(cells + ncells) - whole, MADV_DONTNEED);
 }
 
 /* 1 if loaded, 0 if there is no such file, -1 if it is damaged or for another network. Roads that aren't built yet are
@@ -367,6 +378,8 @@ static inline int read_net(const char *path, bool to_learn)
     file_t f = {.fd = open(path, O_RDONLY)};
     if (f.fd < 0)
         return errno == ENOENT ? 0 : -1;
+    if (to_learn)
+        room_for_the_end();
     f.buf = malloc(PIECE);
     road_t *before[17];
     memcpy(before, roads, sizeof before);
