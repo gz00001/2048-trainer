@@ -117,7 +117,7 @@ static void check_look_up(void)
         while (s + 1 < nsets && top >= sets[s + 1].from)
             s++;
         u32 ix[LOOKUPS];
-        look_up(b, ix);
+        look_up(b, level(b), ix);
         for (int p = 0; p < LARGE + SMALL; p++) {
             u32 want[8], sum = 0, sum_want = 0;
             for (int turn = 0; turn < 8; turn++) {
@@ -149,7 +149,7 @@ static void check_look_up(void)
         }
         /* turning the board changes the order, not the value */
         u32 other[LOOKUPS];
-        look_up(transpose(flip(b)), other);
+        look_up(transpose(flip(b)), level(b), other);
         u32 x = 0, y = 0;
         for (int i = 0; i < LOOKUPS; i++)
             x += ix[i] * 2654435761u, y += other[i] * 2654435761u;
@@ -172,8 +172,8 @@ static void check_inheritance(void)
         for (int k = 0; k < 16; k++)
             if (at(b, k) == 14)
                 before -= 1ull << 4 * k;
-        look_up(b, ix);
-        look_up(before, old);
+        look_up(b, level(b), ix);
+        look_up(before, level(before), old);
         float want = 0;
         for (int i = 0; i < LOOKUPS; i++)
             cells[old[i]].w = (float)(next_random64(&seed) >> 50) + 1; /* 0 would be: not learned */
@@ -196,7 +196,7 @@ static void check_learning(void)
     double size = 0, rate = 0, sum = 0, sum_want = 0;
     u32 ix[LOOKUPS];
     int fresh;
-    look_up(0xFEDCBA9876543210, ix); /* 16 different cells, so that no weight is looked up twice */
+    look_up(0xFEDCBA9876543210, 4, ix); /* 16 different cells, so that no weight is looked up twice */
     for (int i = 0; i < LOOKUPS; i++)
         for (int j = 0; j < i; j++)
             OK(ix[i] != ix[j], "the board for this check looks up a weight twice");
@@ -232,25 +232,29 @@ static void check_learning(void)
     OK(fabs(sum / sum_want - 1) < 0.01, "the value reaches %f, not %f", sum, sum_want);
 }
 
-/* The network's own move, for play and for practice. With tiles of 16384 and up both have to see the same halved board, and
- * count the same points, or a move that makes such a tile seems to be worth far more or less than it is. */
+/* The network's own move, for play and for practice. With tiles of 16384 and up both have to see the same halved board, or a
+ * move that makes such a tile seems to be worth far more or less than it is. */
 static void check_network_move(void)
 {
     for (int n = 0; n < 200000; n++) {
         int which[4] = {0};
-        const u64 b = some_board(n % 16), small = halved_fast(b, which);
+        const u64 b = some_board(n % 16);
         u64 after[4];
-        int reward[4], points = 0, best = -1, fresh, score;
+        int reward[4], best = -1, fresh;
         float top = 0, v[4];
         u32 ix[4][LOOKUPS];
         all_moves(b, after, reward);
         for (int d = 0; d < 4; d++)
             if (reward[d] >= 0) {
-                look_up(halved_fast(after[d], &which[d]), ix[d]);
-                int real = 0; /* the tiles from a 128 up, on a board with a 16384 */
+                const u64 small = halved_fast(after[d], &which[d]);
+                int halved = 0; /* the tiles that were, from a 128 up */
                 for (int k = 0; k < 16; k++)
-                    real |= 1 << at(after[d], k) >> 7;
-                OK(which[d] == (real >= 1 << 7 ? real : 0), "%016llx: %x", (long long)after[d], which[d]);
+                    if (at(small, k) != at(after[d], k))
+                        halved |= 1 << at(after[d], k) >> 7;
+                OK(which[d] == halved && !which[d] == (small == after[d]), "%016llx: %x", (long long)after[d], which[d]);
+                look_up(small, level(after[d]), ix[d]); /* large boards have weights of their own */
+                u32 seen[LOOKUPS];
+                OK(see(after[d], seen) == which[d] && !memcmp(seen, ix[d], sizeof seen), "%016llx has other weights", (long long)after[d]);
                 if (which[d])
                     tall[which[d]].w = (float)(next_random64(&seed) % 20000) - 10000;
             }
@@ -260,17 +264,12 @@ static void check_network_move(void)
         for (int d = 0; d < 4; d++) {
             if (reward[d] < 0)
                 continue;
-            slow_move(small, d, &score);
-            v[d] = score + value(ix[d], &fresh) + tall[which[d]].w;
+            v[d] = reward[d] + value(ix[d], &fresh) + tall[which[d]].w;
             if (best < 0 || v[d] > top)
                 top = v[d], best = d;
         }
-        const int got = network_move(b, after, reward, &points);
+        const int got = network_move(after, reward);
         OK(got == best, "%016llx: move %d, not %d", (long long)b, got, best);
-        if (got >= 0) {
-            slow_move(small, got, &score);
-            OK(points == score, "%016llx: %d points, not %d", (long long)b, points, score);
-        }
         for (int d = 0; d < 4 && n % 4 == d; d++)
             for (int i = 0; i < LOOKUPS && reward[d] >= 0; i++)
                 cells[ix[d][i]] = (cell_t){0, 0, 0};
@@ -691,7 +690,8 @@ static void check_files(void)
      * is 0 here */
     for (char kind = '2'; kind >= '1'; kind--) {
         forget_all();
-        cells[where[1]] = was[1];
+        cells[where[0]] = was[0];
+        cells[where[1]] = was[1]; /* in the set for a 32768, which wasn't for halved boards then */
         tall[300] = tall_was[1];
         OK(write_net(file, &size), "can't write it without roads");
         const size_t from = sizeof(header_t) + tests_made * sizeof *tests, end = size - sizeof tall - (kind == '1' ? 12 : 8);
@@ -706,7 +706,8 @@ static void check_files(void)
         OK(fwrite(whole, 1, end, old) == end && fwrite(&sum.sum, 8, 1, old) == 1 && fclose(old) == 0 && !truncate(file, end + 8), "can't write the old file");
         free(whole);
         round_now = 0;
-        OK(read_net(file, true) == 1 && round_now == 7 && roads[15]->from == CHAINS && cells[where[1]].w == was[1].w, "can't read a file of kind %c", kind);
+        OK(read_net(file, true) == 1 && round_now == 7 && roads[15]->from == CHAINS && cells[where[0]].w == was[0].w, "can't read a file of kind %c", kind);
+        OK(!cells[where[1]].w && !cells[where[1]].a, "keeps weights that aren't for halved boards");
         OK(!tall[300].w && !tall[300].a, "large tiles have weights that aren't in the file");
     }
     forget_all();
@@ -716,7 +717,7 @@ static void check_files(void)
     unknown = 0;
 }
 
-/* A network from before practice halved large tiles has tables for boards with a 16384 or more, that nothing looks at now. */
+/* A network from before practice halved large tiles has other tables for boards with a 16384 or more. */
 static void check_old_network(void)
 {
     enum { N = 1000 };
@@ -734,8 +735,7 @@ static void check_old_network(void)
         }
         for (int i = 0; i < N; i++)
             was[i] = cells[where[i]];
-        drop_unused(); /* at every start, and nothing else may change however often that is */
-        drop_unused();
+        drop_unhalved(); /* nothing else may change */
         for (int i = 0; i < N; i++) {
             const cell_t *c = &cells[where[i]];
             int s = 0;
@@ -810,7 +810,7 @@ static void check_progress(void)
                 if (reward[d] < 0)
                     continue;
                 u32 ix[LOOKUPS];
-                look_up(after[d], ix);
+                look_up(after[d], level(after[d]), ix);
                 float v = reward[d] + value(ix, &fresh);
                 if (best < 0 || v > top)
                     top = v, best = d;
@@ -829,24 +829,36 @@ static void check_progress(void)
     printf("learning: %.0f points at first, %.0f after 1,400 games\n", early, late);
 }
 
-/* Three boards that look the same once they are halved, and that aren't worth the same: practice has to learn that. */
+/* Boards that look the same once they are halved, and that aren't worth the same: practice has to learn that. */
+static float worth(u64 b)
+{
+    u32 ix[LOOKUPS];
+    int fresh;
+    const int which = see(b, ix);
+    return value(ix, &fresh) + tall[which].w;
+}
 static void check_alike(void)
 {
-    static const struct { u64 board; float worth; } LIKE[] = {{0x1002000300050bcd, 2000}, {0x1002000300050bce, 1000}, {0x1002000300050bde, 3000}};
-    int which, fresh;
-    for (int i = 0; i < 3; i++)
+    enum { ALIKE = 4 };
+    static const struct { u64 board; float worth; } LIKE[ALIKE] = {{0x1002000300050bcd, 2000}, {0x1002000300050bce, 1000}, {0x1002000300050bde, 3000}, {0x1002000300050bcf, 5000}};
+    int which;
+    for (int i = 0; i < ALIKE; i++)
         OK(halved_fast(LIKE[i].board, &which) == LIKE[0].board, "board %d looks different", i);
     forget_all();
-    for (int n = 0; n < 6000; n++) { /* one more move, and then the game is over */
-        const int i = next_random64(&seed) % 3;
+    float early = 0;
+    for (int n = 0; n < 12000; n++) { /* one more move, and then the game is over */
+        const int i = n < 2000 ? 0 : 1 + next_random64(&seed) % (ALIKE - 1);
+        if (n == 2000) {
+            early = worth(LIKE[0].board);
+            for (int k = 1; k < ALIKE; k++)
+                OK(fabsf(worth(LIKE[k].board) - early) < 1, "board %d starts with %f, not with what the network knew before", k, worth(LIKE[k].board));
+        }
         learn_game((u64[]){LIKE[i].board, 0x1212212112122121}, (float[]){0, LIKE[i].worth}, 2, 1, 0.5f, &seed);
     }
-    for (int i = 0; i < 3; i++) {
-        u32 ix[LOOKUPS];
-        look_up(halved_fast(LIKE[i].board, &which), ix);
-        const float v = value(ix, &fresh) + tall[which].w;
-        OK(fabsf(v - LIKE[i].worth) < 100, "%016llx is worth %.0f, not %.0f", (long long)LIKE[i].board, v, LIKE[i].worth);
-    }
+    for (int i = 0; i < ALIKE; i++)
+        OK(fabsf(worth(LIKE[i].board) - LIKE[i].worth) < 100, "%016llx is worth %.0f, not %.0f", (long long)LIKE[i].board, worth(LIKE[i].board), LIKE[i].worth);
+    OK(fabsf(worth(LIKE[0].board) - early) < 1, "large boards changed what a small one is worth");
+    halved_fast(LIKE[2].board, &which);
     OK(!tall[0].w && !tall[0].a, "a board that isn't halved has a weight for its large tiles");
     forget_all();
     OK(!tall[which].w && !tall[which].a, "still knows what the large tiles add");

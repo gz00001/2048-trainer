@@ -139,19 +139,18 @@ static inline int level(u64 b)
  * the board halved as often as that takes. Every round of the game, to 32768, 49152, 57344 and so on, then looks like
  * the one it knows best.
  * But then boards look the same that aren't: 16384 8192 and 16384 4096 are both 8192 4096, though the first is a merge
- * further. *which says which tiles from a 128 up are really there, 0 for a board that isn't halved. */
+ * further. *which says which tiles were halved, from a 128 up, and is 0 if none were. */
 #define HALVE_FROM 14
 #define TALL_FROM 7
-static inline u64 halved_fast(u64 b, int *which)
+static inline u64 halved_fast(u64 real, int *which)
 {
+    u64 b = real;
     *which = 0;
     for (int top; (top = max_tile(b)) >= HALVE_FROM;) {
         u32 there = 0;
         int gap = top - 1;
         for (int k = 0; k < 64; k += 4)
             there |= 1u << (b >> k & 15);
-        if (!*which)
-            *which = there >> TALL_FROM;
         while (gap && there >> gap & 1)
             gap--;
         if (!gap)
@@ -160,6 +159,9 @@ static inline u64 halved_fast(u64 b, int *which)
             if ((int)(b >> k & 15) > gap)
                 b -= 1ull << k;
     }
+    for (int k = 0; b != real && k < 64; k += 4)
+        if ((b ^ real) >> k & 15)
+            *which |= 1 << (real >> k & 15) >> TALL_FROM;
     return b;
 }
 
@@ -232,7 +234,7 @@ typedef struct {
 
 static cell_t *cells;
 static size_t ncells;
-/* what the tiles that are really there add to the value of a halved board. The first one stays 0. */
+/* what the tiles that were halved add to the value of a board. The first one stays 0. */
 static cell_t tall[1 << (16 - TALL_FROM)];
 static set_t sets[MAX_SETS];
 static int nsets, set_of[5];
@@ -271,10 +273,10 @@ static void build_sets(const int *from, int n)
     }
 }
 
-/* where a board's weights are */
-static inline void look_up(u64 b, u32 *restrict ix)
+/* where a board's weights are, in the set for its level */
+static inline void look_up(u64 b, int l, u32 *restrict ix)
 {
-    const set_t *S = &sets[set_of[level(b)]];
+    const set_t *S = &sets[set_of[l]];
     u64 v = flip(b), t = transpose(b), h = mirror(t);
     u64 turned[8] = {b, v, mirror(b), mirror(v), t, h, flip(t), flip(h)};
     u32 g[8 * LARGE], *small = ix + 8 * LARGE;
@@ -301,6 +303,15 @@ static inline void look_up(u64 b, u32 *restrict ix)
     for (int p = 0; p < LARGE; p++, at += S->tab)
         for (int s = 0; s < 8; s++)
             ix[p * 8 + s] = at + S->digits[g[p * 8 + s] & 4095] * S->cube + S->digits[g[p * 8 + s] >> 12];
+}
+/* The same for a real board. Large tiles are halved, but the set is the one for what is really there: a 16384 with the same
+ * tiles around it as an 8192 is the harder game. Returns which tiles were halved. */
+static inline int see(u64 real, u32 *restrict ix)
+{
+    int which;
+    const u64 b = halved_fast(real, &which);
+    look_up(b, level(real), ix);
+    return which;
 }
 /* Start loading them into the cache. Not with __builtin_prefetch: that becomes a prfm with a shifted index, which
  * makes a Raspberry Pi 5 (Cortex-A76) load the wrong memory and costs a third of the speed. */
@@ -388,31 +399,26 @@ static inline float value(const u32 *ix, int *fresh)
 #endif
 }
 
-/* The best move without looking ahead, or -1: its points plus what the board after it is worth, both as the network sees
- * them, with large tiles halved. *points are those points: what practice learns from. They have to be the same as in play.
- * Practice used to see the real tiles, and then a move that made a 16384 looked 79,000 points better than waiting one
- * move with it. */
-static inline int network_move(u64 board, const u64 after[4], const int reward[4], int *points)
+/* The best move without looking ahead, or -1: its points plus what the board after it is worth. Practice has to learn from
+ * the boards as they are seen in play. It used to see the real tiles, and then a move that made a 16384 looked 79,000
+ * points better in play than waiting one move with it. */
+static inline int network_move(const u64 after[4], const int reward[4])
 {
-    u64 small[4];
-    int gain[4], which[4], best = -1, fresh;
+    int which[4], best = -1, fresh;
     u32 ix[4][LOOKUPS];
     float top = 0;
-    all_moves(halved_fast(board, which), small, gain);
     for (int d = 0; d < 4; d++)
         if (reward[d] >= 0) {
-            look_up(halved_fast(after[d], &which[d]), ix[d]);
+            which[d] = see(after[d], ix[d]);
             fetch(ix[d]);
         }
     for (int d = 0; d < 4; d++) {
         if (reward[d] < 0)
             continue;
-        float v = gain[d] + value(ix[d], &fresh) + tall[which[d]].w;
+        float v = reward[d] + value(ix[d], &fresh) + tall[which[d]].w;
         if (best < 0 || v > top)
             top = v, best = d;
     }
-    if (best >= 0)
-        *points = gain[best];
     return best;
 }
 
@@ -506,12 +512,12 @@ static inline double learn_game(const u64 *boards, const float *rewards, int n, 
     double squares = 0;
     float target = 0;
     for (int t = n - 1; t >= 0 && t > n - 1 - AHEAD; t--) {
-        look_up(halved_fast(boards[t], &which[t & 3]), ring[t & 3]);
+        which[t & 3] = see(boards[t], ring[t & 3]);
         fetch(ring[t & 3]);
     }
     for (int t = n - 1; t >= 0; t--) {
         if (t >= AHEAD) {
-            look_up(halved_fast(boards[t - AHEAD], &which[(t - AHEAD) & 3]), ring[(t - AHEAD) & 3]);
+            which[(t - AHEAD) & 3] = see(boards[t - AHEAD], ring[(t - AHEAD) & 3]);
             fetch(ring[(t - AHEAD) & 3]);
         }
         int fresh;

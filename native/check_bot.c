@@ -32,6 +32,8 @@ static u64 board(const int *tile, int n)
 /* the same with a 65536 at `wall`, written as `label` */
 static u64 walled(u64 b, int wall, int label) { return (b & ~(15ULL << 4 * wall)) | (u64)label << 4 * wall; }
 
+static u64 halved(u64 b, wall_t wall, int *which) { return halved_fast(as_practised(b, wall), which); }
+
 static void check_halving(void)
 {
     int which, as;
@@ -67,6 +69,7 @@ static void check_halving(void)
     mind_t m = new_mind();
     const u64 b = BOARD(16384, 8192, 2048, 4);
     halved(b, NO_WALL, &which);
+    OK(which, "it isn't halved");
     tall[which].w = 1000;
     OK(after_move(&m, b, 0) == 1000, "it isn't counted");
     const float ahead = after_move(&m, b, 1);

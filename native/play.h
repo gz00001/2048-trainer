@@ -73,35 +73,25 @@ static inline bool allowed(u64 after, int reward, wall_t wall)
     return reward >= 0 && (wall.cell < 0 || cell_of(after, wall.cell) == wall.label);
 }
 
-/* halved_fast() with a wall, which is a 65536. *which then says which tiles are there once that is a 32768. */
-static u64 halved(u64 b, wall_t wall, int *which)
+/* Practice has no 65536. So the tiles above the first gap are halved once, as often in engine.h, and it is a 32768. */
+static u64 as_practised(u64 b, wall_t wall)
 {
     if (wall.cell < 0)
-        return halved_fast(b, which);
-    *which = 0;
-    int v[16];
-    u64 small = 0;
-    for (int k = 0; k < 16; k++)
-        v[k] = k == wall.cell ? 16 : cell_of(b, k);
-    for (;;) {
-        int top = 0, gap;
-        u32 there = 0;
+        return b;
+    int gap = 15;
+    while (gap && b != 0) {
+        bool there = false;
         for (int k = 0; k < 16; k++)
-            there |= 1u << v[k], top = v[k] > top ? v[k] : top;
-        if (top < HALVE_FROM)
+            there |= k != wall.cell && cell_of(b, k) == gap;
+        if (!there)
             break;
-        if (top < 16 && !*which)
-            *which = there >> TALL_FROM;
-        for (gap = top - 1; gap && there >> gap & 1; gap--)
-            ;
-        if (!gap)
-            break; /* every tile from 2 up: a full board, and nothing can move */
-        for (int k = 0; k < 16; k++)
-            v[k] -= v[k] > gap;
+        gap--;
     }
+    u64 seen = 15ULL << 4 * wall.cell; /* also if there is no gap: then nothing can move */
     for (int k = 0; k < 16; k++)
-        small |= (u64)(v[k] < 15 ? v[k] : 15) << 4 * k;
-    return small;
+        if (k != wall.cell)
+            seen |= (u64)(cell_of(b, k) - (gap && cell_of(b, k) > gap)) << 4 * k;
+    return seen;
 }
 
 /* ---- the network's move ---- */
@@ -126,10 +116,10 @@ static float after_move(mind_t *m, u64 b, int look);
 static float best_move(mind_t *m, u64 b, int look, int *move)
 {
     u64 after[4], small[4];
-    int reward[4], small_reward[4], which, best = -1;
+    int reward[4], small_reward[4], best = -1;
     float top = 0;
     all_moves(b, after, reward);
-    all_moves(halved(b, m->wall, &which), small, small_reward); /* the same moves, with rewards that fit the network's values */
+    all_moves(as_practised(b, m->wall), small, small_reward); /* the same moves, with rewards that fit the network's values */
     for (int d = 0; d < 4; d++) {
         if (!allowed(after[d], reward[d], m->wall))
             continue;
@@ -146,8 +136,8 @@ static float after_move(mind_t *m, u64 b, int look)
 {
     if (!look) {
         u32 ix[LOOKUPS];
-        int fresh, which;
-        look_up(halved(b, m->wall, &which), ix);
+        int fresh;
+        const int which = see(as_practised(b, m->wall), ix);
         fetch(ix);
         return value(ix, &fresh) + tall[which].w;
     }

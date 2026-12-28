@@ -143,12 +143,12 @@ static void new_game(worker_t *w)
 static void practise(worker_t *w)
 {
     u64 after[4];
-    int reward[4], points, d;
+    int reward[4], d;
     all_moves(w->board, after, reward);
-    d = w->length < LONGEST ? network_move(w->board, after, reward, &points) : -1;
+    d = w->length < LONGEST ? network_move(after, reward) : -1;
     if (d >= 0) {
         w->boards[w->length] = after[d];
-        w->rewards[w->length++] = points;
+        w->rewards[w->length++] = reward[d];
         w->score += reward[d];
         w->board = spawn_fast(after[d], &w->seed);
         for (int i = 0; i < nlate && reward[d] >= 16; i++)
@@ -747,7 +747,6 @@ int main(int argc, char **argv)
         say("carrying on from round %d after %s moves (loaded in %.0f s)", round_now, points(moves), seconds() - t);
     else
         say("starting with a network that knows nothing");
-    drop_unused();
     write_history();
     for (int goal = 0; goal <= 16 && late_part > 0; goal++)
         if (roads[goal])

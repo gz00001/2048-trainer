@@ -80,7 +80,7 @@ static inline bool worth_keeping(void)
 }
 
 #define MAGIC 0x3354454E38343032ULL          /* "2048NET3" */
-#define MAGIC_ALIKE 0x3254454E38343032ULL    /* "2048NET2": without weights for the large tiles */
+#define MAGIC_ALIKE 0x3254454E38343032ULL    /* "2048NET2": from before practice halved large tiles */
 #define MAGIC_NO_ROADS 0x3154454E38343032ULL /* "2048NET1": and without roads */
 #define BLOCK 4096
 #define PIECE (4u << 20) /* read, written and summed in pieces of this size */
@@ -346,9 +346,9 @@ static inline void forget_all(void)
         }
 }
 
-/* Boards with a 16384 or more are halved before anything is looked up, but for a few that have every smaller tile too. So
- * only networks from before practice did that have much in the tables for those boards: give their memory back. */
-static inline void drop_unused(void)
+/* Networks from before practice halved boards with a 16384 or more have learned about other boards in the tables for them.
+ * Without that, these start with what the network knows about an 8192. */
+static inline void drop_unhalved(void)
 {
     int first = 0;
     while (first < nsets && sets[first].from < HALVE_FROM)
@@ -395,6 +395,8 @@ static inline int read_net(const char *path, bool to_learn)
         memcpy(roads, before, sizeof before); /* a damaged file can have a road in it that nobody asked for */
         return -1;
     }
+    if (h.magic != MAGIC)
+        drop_unhalved();
     unknown = h.unknown;
     round_now = h.round;
     tests_made = h.tests;
