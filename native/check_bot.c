@@ -32,16 +32,13 @@ static u64 board(const int *tile, int n)
 /* the same with a 65536 at `wall`, written as `label` */
 static u64 walled(u64 b, int wall, int label) { return (b & ~(15ULL << 4 * wall)) | (u64)label << 4 * wall; }
 
-static u64 halved(u64 b, wall_t wall, int *which) { return halved_fast(as_practised(b, wall), which); }
-
 static void check_halving(void)
 {
-    int which, as;
-    OK(halved(BOARD(8192, 4096, 2, 0, 2), NO_WALL, &which) == BOARD(8192, 4096, 2, 0, 2) && !which, "an 8192 stays");
-    OK(halved(BOARD(16384, 8192, 2048, 4), NO_WALL, &which) == BOARD(8192, 4096, 2048, 4), "above the gap");
-    OK(halved(BOARD(32768, 16384, 2048, 4), NO_WALL, &which) == BOARD(8192, 4096, 2048, 4), "twice");
-    OK(halved(BOARD(32768, 16384, 8192, 4096, 2048, 512), NO_WALL, &which) == BOARD(8192, 4096, 2048, 1024, 512, 256), "gap after gap");
-    OK(halved(BOARD(16384, 8192, 8192, 4096, 2048), NO_WALL, &which) == BOARD(8192, 4096, 4096, 2048, 1024), "a pair stays a pair");
+    OK(halved(BOARD(8192, 4096, 2, 0, 2), NO_WALL) == BOARD(8192, 4096, 2, 0, 2), "an 8192 stays");
+    OK(halved(BOARD(16384, 8192, 2048, 4), NO_WALL) == BOARD(8192, 4096, 2048, 4), "above the gap");
+    OK(halved(BOARD(32768, 16384, 2048, 4), NO_WALL) == BOARD(8192, 4096, 2048, 4), "twice");
+    OK(halved(BOARD(32768, 16384, 8192, 4096, 2048, 512), NO_WALL) == BOARD(8192, 4096, 2048, 1024, 512, 256), "gap after gap");
+    OK(halved(BOARD(16384, 8192, 8192, 4096, 2048), NO_WALL) == BOARD(8192, 4096, 4096, 2048, 1024), "a pair stays a pair");
     for (int n = 0; n < 200000; n++) { /* the same moves are possible, and they do the same to the halved board */
         u64 b = 0, after[4], small[4];
         int reward[4], small_reward[4];
@@ -49,7 +46,7 @@ static void check_halving(void)
             u64 z = next_random64(&seed);
             b |= (z % 3 ? z >> 8 & 7 : (z >> 8) % 16) << 4 * k;
         }
-        u64 h = halved(b, NO_WALL, &which);
+        u64 h = halved(b, NO_WALL);
         all_moves(b, after, reward);
         all_moves(h, small, small_reward);
         for (int d = 0; d < 4; d++) {
@@ -58,24 +55,8 @@ static void check_halving(void)
         }
     }
     /* a 65536 is halved too, whatever its label */
-    OK(halved(walled(BOARD(0, 32768, 2048, 4), 0, 3), (wall_t){0, 3}, &which) == BOARD(8192, 4096, 2048, 4), "a 65536");
-    halved(BOARD(32768, 16384, 2048, 4), NO_WALL, &as);
-    OK(which == as && which, "its large tiles are %x, not %x", which, as); /* practice has no 65536, so it counts as a 32768 */
-    OK(halved(walled(BOARD(0, 32768, 16384, 8192, 512, 2), 0, 14), (wall_t){0, 14}, &which) == BOARD(8192, 4096, 2048, 1024, 512, 2), "a 65536 and its row");
-    halved(BOARD(32768, 16384, 8192, 4096, 512, 2), NO_WALL, &as);
-    OK(which == as && which, "its large tiles are %x, not %x", which, as);
-
-    /* what the large tiles add counts in play too, also when it looks ahead */
-    mind_t m = new_mind();
-    const u64 b = BOARD(16384, 8192, 2048, 4);
-    halved(b, NO_WALL, &which);
-    OK(which, "it isn't halved");
-    tall[which].w = 1000;
-    OK(after_move(&m, b, 0) == 1000, "it isn't counted");
-    const float ahead = after_move(&m, b, 1);
-    OK(ahead > 1000 && ahead < 1010, "looking ahead a board is worth %f", ahead);
-    memset(tall, 0, sizeof tall);
-    free(m.seen);
+    OK(halved(walled(BOARD(0, 32768, 2048, 4), 0, 3), (wall_t){0, 3}) == BOARD(8192, 4096, 2048, 4), "a 65536");
+    OK(halved(walled(BOARD(0, 32768, 16384, 8192, 512, 2), 0, 14), (wall_t){0, 14}) == BOARD(8192, 4096, 2048, 1024, 512, 2), "a 65536 and its row");
 }
 
 /* the slow game that knows every tile against the fast one */

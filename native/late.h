@@ -151,7 +151,7 @@ static int whole_move(u64 board, u64 after[4], int reward[4])
     const road_t *R = road_of(cells16, &b, &length);
     if (R && (d = chain_choose(R, b, length, &next, &next_length, &left)) >= 0)
         return d;
-    return network_move(after, reward);
+    return network_move(board, after, reward);
 }
 
 /* ---- practice ---- */
@@ -229,7 +229,7 @@ static float play_stage(late_t *L, int w, bool by_the_rest, u64 *boards, int *n,
         float left = 1;
         all_moves(real, real_after, reward);
         if (by_the_rest) {
-            if ((d = network_move(real_after, reward)) >= 0) {
+            if ((d = network_move(real, real_after, reward)) >= 0) {
                 chain_moves(R, b, w, after);
                 next = after[d];
                 nw = settle(R, b, &next, w, &left);

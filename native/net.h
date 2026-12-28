@@ -79,9 +79,8 @@ static inline bool worth_keeping(void)
     return n ? t->avg > sum / n - sqrt(squares / n / n + t->err * t->err) : beats_kept();
 }
 
-#define MAGIC 0x3354454E38343032ULL          /* "2048NET3" */
-#define MAGIC_ALIKE 0x3254454E38343032ULL    /* "2048NET2": from before practice halved large tiles */
-#define MAGIC_NO_ROADS 0x3154454E38343032ULL /* "2048NET1": and without roads */
+#define MAGIC 0x3254454E38343032ULL     /* "2048NET2" */
+#define MAGIC_OLD 0x3154454E38343032ULL /* "2048NET1": without roads */
 #define BLOCK 4096
 #define PIECE (4u << 20) /* read, written and summed in pieces of this size */
 
@@ -297,7 +296,6 @@ static inline bool write_net(const char *path, u64 *size)
             h.from[i] = sets[i].from;
         put(&f, &h, sizeof h);
         put(&f, tests, tests_made * sizeof *tests);
-        put(&f, tall, sizeof tall);
         put_weights(&f, cells, ncells, NULL);
         for (int goal = 0; goal <= 16; goal++)
             started += roads[goal] && roads[goal]->from < CHAINS;
@@ -337,7 +335,6 @@ static inline bool write_net(const char *path, u64 *size)
 static inline void forget_all(void)
 {
     madvise(cells, ncells * sizeof *cells, MADV_DONTNEED); /* all zeros again */
-    memset(tall, 0, sizeof tall);
     for (int goal = 0; goal <= 16; goal++)
         if (roads[goal]) {
             road_t *R = roads[goal];
@@ -346,9 +343,9 @@ static inline void forget_all(void)
         }
 }
 
-/* Networks from before practice halved boards with a 16384 or more have learned about other boards in the tables for them.
- * Without that, these start with what the network knows about an 8192. */
-static inline void drop_unhalved(void)
+/* In play, boards with a 16384 or more are halved before anything is looked up. Only practice needs the tables for those
+ * boards: give their memory back. */
+static inline void drop_unused(void)
 {
     int first = 0;
     while (first < nsets && sets[first].from < HALVE_FROM)
@@ -377,12 +374,11 @@ static inline int read_net(const char *path, bool to_learn)
     f.left = ok ? st.st_size - 8 : 0;
     header_t h;
     u32 more = 0;
-    ok = ok && get(&f, &h, sizeof h) && (h.magic == MAGIC || h.magic == MAGIC_ALIKE || h.magic == MAGIC_NO_ROADS) && h.nsets == nsets && h.ncells == ncells && h.tests >= 0 && h.tests <= KEEP_TESTS;
+    ok = ok && get(&f, &h, sizeof h) && (h.magic == MAGIC || h.magic == MAGIC_OLD) && h.nsets == nsets && h.ncells == ncells && h.tests >= 0 && h.tests <= KEEP_TESTS;
     for (int i = 0; ok && i < nsets; i++)
         ok = h.from[i] == sets[i].from;
-    memset(tall, 0, sizeof tall);
-    ok = ok && get(&f, tests, h.tests * sizeof *tests) && (h.magic != MAGIC || get(&f, tall, sizeof tall)) && get_weights(&f, cells, NULL, ncells, false);
-    ok = ok && (h.magic == MAGIC_NO_ROADS || get(&f, &more, sizeof more));
+    ok = ok && get(&f, tests, h.tests * sizeof *tests) && get_weights(&f, cells, NULL, ncells, false);
+    ok = ok && (h.magic == MAGIC_OLD || get(&f, &more, sizeof more));
     while (ok && more--)
         ok = get_road(&f, to_learn);
     u64 sum;
@@ -395,8 +391,6 @@ static inline int read_net(const char *path, bool to_learn)
         memcpy(roads, before, sizeof before); /* a damaged file can have a road in it that nobody asked for */
         return -1;
     }
-    if (h.magic != MAGIC)
-        drop_unhalved();
     unknown = h.unknown;
     round_now = h.round;
     tests_made = h.tests;

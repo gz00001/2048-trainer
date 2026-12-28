@@ -134,20 +134,12 @@ function read(player: Player, folder: string) {
 }
 
 type RoadInFile = { goal: number; from?: number; rest?: number; weights?: [number, number][] };
-/**
- * A file as in native/net.h, with a network that knows nothing but some weights of its roads, in 1/2048, and what large
- * tiles add. `null`: one from before the roads. Without `tall` it is from before large tiles added something.
- */
-function networkFile(name: string, roads: RoadInFile[] | null, tall?: Record<number, number>): string {
-  const head = Buffer.alloc(72), parts = [head], end = Buffer.alloc(4, 0xff);
-  head.write(tall ? "2048NET3" : roads ? "2048NET2" : "2048NET1", "latin1");
+/** A file as in native/net.h, with a network that knows nothing but some weights of its roads, in 1/2048. `null`: one from before the roads. */
+function networkFile(name: string, roads: RoadInFile[] | null): string {
+  const head = Buffer.alloc(76), parts = [head], end = Buffer.alloc(4, 0xff);
+  head.write(roads ? "2048NET2" : "2048NET1", "latin1");
   [0, 12, 13, 14, 15].forEach((from, i) => head.writeInt32LE(from, 12 + 4 * i));
-  if (tall) {
-    const cells = Buffer.alloc(512 * 8);
-    for (const which in tall) cells.writeFloatLE(tall[which]!, 8 * +which);
-    parts.push(cells);
-  }
-  parts.push(end);
+  end.copy(head, 72);
   if (roads) parts.push(Buffer.from(Uint32Array.of(roads.length).buffer));
   for (const { goal, from = FIRST, rest = 0, weights = [] } of roads ?? []) {
     const road = Buffer.alloc(116);
@@ -256,28 +248,6 @@ test("a road counts its weights as in the file, also those that nobody has learn
   ] as [string, number, string?][]) {
     assert.equal(roadOf(cells(there), (to) => (to === 10 || to === 15 ? FIRST : undefined), seen), goal, there);
     if (goal) assert.deepEqual(seen, cells(as), there);
-  }
-});
-
-test("boards that look the same once they are halved can be worth different amounts", () => {
-  const player = (tall?: Record<number, number>) => {
-    const folder = join(work, `tall-${JSON.stringify(tall ?? "none").replace(/\W+/g, "-")}`), one = new Player();
-    pack(networkFile("tall.net", [], tall), folder);
-    read(one, folder);
-    return one;
-  };
-  const tiles = (...all: number[]) => all.reduce((which, tile) => which | (1 << (tile - 7)), 0);
-  const after = new Uint8Array(16);
-  // does it join the two 4096 below a 16384, or below a 65536 and a 32768, which practice sees as a 32768 and a 16384?
-  for (const [first, seenAs] of [[[14], [14]], [[16, 15], [15, 14]]] as const) {
-    const board = new Uint8Array(16), joined = tiles(...seenAs, 13), apart = tiles(...seenAs, 12);
-    board.set(first);
-    board[4] = board[8] = 12; // up joins them, and left only moves the 2
-    board[15] = 1;
-    const joins = (one: Player) => (move(board, one.choose(board), after), after.includes(13));
-    assert.ok(joins(player()), "a merge brings points, and nothing else counts");
-    assert.ok(!joins(player({ [apart]: 40_000 })), `${first}: better to wait`);
-    assert.ok(joins(player({ [apart]: 40_000, [joined]: 48_000 })), `${first}: better to join them`);
   }
 });
 
@@ -486,9 +456,6 @@ test("the small network makes the same moves as the program in C", { skip: nativ
   assert.ok(both(), said);
   const net = join(work, "data", "latest.net"), file = readFileSync(net);
   let at = 72 + file.readInt32LE(36) * 112;
-  // practice this short makes no 16384, so give the large tiles something to add
-  for (let which = 128; which < 512; which++) file.writeFloatLE(8 * ((which * 7919) % 2001) - 8000, at + 8 * which);
-  at += 512 * 8;
   /** goes through a list of learned weights: `round` gets each one's number and place in the file. Returns how many there are. */
   const eachWeight = (size: number, round: (cell: number) => void): number => {
     let learned = 0;

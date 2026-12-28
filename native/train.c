@@ -145,7 +145,7 @@ static void practise(worker_t *w)
     u64 after[4];
     int reward[4], d;
     all_moves(w->board, after, reward);
-    d = w->length < LONGEST ? network_move(after, reward) : -1;
+    d = w->length < LONGEST ? practice_move(after, reward) : -1;
     if (d >= 0) {
         w->boards[w->length] = after[d];
         w->rewards[w->length++] = reward[d];

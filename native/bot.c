@@ -341,6 +341,7 @@ int main(int argc, char **argv)
         fprintf(stderr, found ? "%s is damaged\n" : "can't read %s\n", net_path);
         return 1;
     }
+    drop_unused();
     build_chain_rows();
     known = by_table;
     if (gigabytes > 0 && !make_room(gigabytes)) {
