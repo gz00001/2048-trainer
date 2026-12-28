@@ -141,9 +141,8 @@ static void feed_whole_game(late_t *L, u64 real, int *length, u64 *rng)
 /* the move of the part for every board */
 static int general_move(u64 board, const u64 after[4], const int reward[4])
 {
-    u64 seen;
     int points;
-    return network_move(board, after, reward, &seen, &points);
+    return network_move(board, after, reward, &points);
 }
 /* the move of whichever part knows the board best, as in bot.c */
 static int whole_move(u64 board, u64 after[4], int reward[4])

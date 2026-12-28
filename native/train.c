@@ -142,12 +142,12 @@ static void new_game(worker_t *w)
 
 static void practise(worker_t *w)
 {
-    u64 after[4], seen;
+    u64 after[4];
     int reward[4], points, d;
     all_moves(w->board, after, reward);
-    d = w->length < LONGEST ? network_move(w->board, after, reward, &seen, &points) : -1;
+    d = w->length < LONGEST ? network_move(w->board, after, reward, &points) : -1;
     if (d >= 0) {
-        w->boards[w->length] = seen;
+        w->boards[w->length] = after[d];
         w->rewards[w->length++] = points;
         w->score += reward[d];
         w->board = spawn_fast(after[d], &w->seed);
@@ -747,11 +747,7 @@ int main(int argc, char **argv)
         say("carrying on from round %d after %s moves (loaded in %.0f s)", round_now, points(moves), seconds() - t);
     else
         say("starting with a network that knows nothing");
-    /* Practice used to see large tiles as they are. Now that it halves them, as play does, every board is worth something else. */
-    if (found && drop_unused()) {
-        loosen(0.1f);
-        say("this network is from before practice halved large tiles: it has to learn again what boards are worth");
-    }
+    drop_unused();
     write_history();
     for (int goal = 0; goal <= 16 && late_part > 0; goal++)
         if (roads[goal])

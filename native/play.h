@@ -73,11 +73,12 @@ static inline bool allowed(u64 after, int reward, wall_t wall)
     return reward >= 0 && (wall.cell < 0 || cell_of(after, wall.cell) == wall.label);
 }
 
-/* halved_fast() with a wall, which is a 65536 */
-static u64 halved(u64 b, wall_t wall)
+/* halved_fast() with a wall, which is a 65536. *which then says which tiles are there once that is a 32768. */
+static u64 halved(u64 b, wall_t wall, int *which)
 {
     if (wall.cell < 0)
-        return halved_fast(b);
+        return halved_fast(b, which);
+    *which = 0;
     int v[16];
     u64 small = 0;
     for (int k = 0; k < 16; k++)
@@ -89,6 +90,8 @@ static u64 halved(u64 b, wall_t wall)
             there |= 1u << v[k], top = v[k] > top ? v[k] : top;
         if (top < HALVE_FROM)
             break;
+        if (top < 16 && !*which)
+            *which = there >> TALL_FROM;
         for (gap = top - 1; gap && there >> gap & 1; gap--)
             ;
         if (!gap)
@@ -123,10 +126,10 @@ static float after_move(mind_t *m, u64 b, int look);
 static float best_move(mind_t *m, u64 b, int look, int *move)
 {
     u64 after[4], small[4];
-    int reward[4], small_reward[4], best = -1;
+    int reward[4], small_reward[4], which, best = -1;
     float top = 0;
     all_moves(b, after, reward);
-    all_moves(halved(b, m->wall), small, small_reward); /* the same moves, with rewards that fit the network's values */
+    all_moves(halved(b, m->wall, &which), small, small_reward); /* the same moves, with rewards that fit the network's values */
     for (int d = 0; d < 4; d++) {
         if (!allowed(after[d], reward[d], m->wall))
             continue;
@@ -143,10 +146,10 @@ static float after_move(mind_t *m, u64 b, int look)
 {
     if (!look) {
         u32 ix[LOOKUPS];
-        int fresh;
-        look_up(halved(b, m->wall), ix);
+        int fresh, which;
+        look_up(halved(b, m->wall, &which), ix);
         fetch(ix);
-        return value(ix, &fresh);
+        return value(ix, &fresh) + tall[which].w;
     }
     seen_t *s = &m->seen[(b ^ (u64)look << 60) * 0x9E3779B97F4A7C15ULL >> (64 - SEEN)];
     if (s->board == b && s->look == look)

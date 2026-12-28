@@ -237,15 +237,23 @@ static void check_learning(void)
 static void check_network_move(void)
 {
     for (int n = 0; n < 200000; n++) {
-        const u64 b = some_board(n % 16), small = halved_fast(b);
-        u64 after[4], seen = 0;
+        int which[4] = {0};
+        const u64 b = some_board(n % 16), small = halved_fast(b, which);
+        u64 after[4];
         int reward[4], points = 0, best = -1, fresh, score;
         float top = 0, v[4];
         u32 ix[4][LOOKUPS];
         all_moves(b, after, reward);
         for (int d = 0; d < 4; d++)
-            if (reward[d] >= 0)
-                look_up(halved_fast(after[d]), ix[d]);
+            if (reward[d] >= 0) {
+                look_up(halved_fast(after[d], &which[d]), ix[d]);
+                int real = 0; /* the tiles from a 128 up, on a board with a 16384 */
+                for (int k = 0; k < 16; k++)
+                    real |= 1 << at(after[d], k) >> 7;
+                OK(which[d] == (real >= 1 << 7 ? real : 0), "%016llx: %x", (long long)after[d], which[d]);
+                if (which[d])
+                    tall[which[d]].w = (float)(next_random64(&seed) % 20000) - 10000;
+            }
         for (int d = 0; d < 4 && n % 4 == d; d++) /* some of the weights know something */
             for (int i = 0; i < LOOKUPS && reward[d] >= 0; i++)
                 cells[ix[d][i]].w = (float)(next_random64(&seed) % 1000) - 400;
@@ -253,21 +261,21 @@ static void check_network_move(void)
             if (reward[d] < 0)
                 continue;
             slow_move(small, d, &score);
-            v[d] = score + value(ix[d], &fresh);
+            v[d] = score + value(ix[d], &fresh) + tall[which[d]].w;
             if (best < 0 || v[d] > top)
                 top = v[d], best = d;
         }
-        const int got = network_move(b, after, reward, &seen, &points);
+        const int got = network_move(b, after, reward, &points);
         OK(got == best, "%016llx: move %d, not %d", (long long)b, got, best);
         if (got >= 0) {
             slow_move(small, got, &score);
-            OK(seen == halved_fast(after[got]), "%016llx: remembers %016llx", (long long)b, (long long)seen);
             OK(points == score, "%016llx: %d points, not %d", (long long)b, points, score);
         }
         for (int d = 0; d < 4 && n % 4 == d; d++)
             for (int i = 0; i < LOOKUPS && reward[d] >= 0; i++)
                 cells[ix[d][i]] = (cell_t){0, 0, 0};
     }
+    memset(tall, 0, sizeof tall);
 }
 
 /* The endgame tables against the same chances worked out the slow way: for making 8 and 16, where that is quick, and
@@ -599,6 +607,10 @@ static void check_files(void)
         for (int i = 0; i < N; i++)
             road_was[r][i] = R->cells[along[r][i]];
     }
+    static cell_t tall_was[sizeof tall / sizeof *tall];
+    for (size_t i = 1; i < sizeof tall / sizeof *tall; i += 1 + i % 3)
+        tall[i] = (cell_t){-10.5f * i, 0x4000 + i, (int16_t)(100 - i)};
+    memcpy(tall_was, tall, sizeof tall);
     tests = calloc(KEEP_TESTS + 1, sizeof *tests);
     tests[0] = (test_t){.at = 1, .avg = 1234.5, .best = 1};
     tests[1] = (test_t){.at = 2, .moves = 99, .avg = 1000.25, .round = 1, .reach = {1, 0.5}};
@@ -632,6 +644,7 @@ static void check_files(void)
             OK(abs(c->r - o->r) < 280, "weight %u learns at %d, not %d", where[i], c->r, o->r);
         }
         OK(learned() == n, "%zu weights, not %zu", learned(), n);
+        OK(!memcmp(tall, tall_was, sizeof tall), "the weights of the large tiles are wrong");
         for (int r = 0, fresh = 0; r < 2; r++, fresh = 0) {
             const road_t *R = roads[ROADS[r]];
             OK(R->from == (r ? 6 : FIRST) && R->apart == 0.5f + r && R->scale[6] == (r ? 1 / 6.0f : 1), "road %d starts with %d, %f, %f", r, R->from, R->apart, R->scale[6]);
@@ -674,33 +687,41 @@ static void check_files(void)
         OK(!truncate(file, i == 0 ? size - 1 : i == 1 ? size / 2 : 10), "can't cut the file");
         OK(read_net(file, true) == -1, "didn't notice that the end is missing");
     }
-    /* a file from before there were roads: without the number of them, which is 0 here */
+    /* files from before the large tiles had weights, and from before there were roads: without the number of them too, which
+     * is 0 here */
+    for (char kind = '2'; kind >= '1'; kind--) {
+        forget_all();
+        cells[where[1]] = was[1];
+        tall[300] = tall_was[1];
+        OK(write_net(file, &size), "can't write it without roads");
+        const size_t from = sizeof(header_t) + tests_made * sizeof *tests, end = size - sizeof tall - (kind == '1' ? 12 : 8);
+        char *whole = malloc(size);
+        FILE *old = fopen(file, "r+b");
+        OK(old && fread(whole, 1, size, old) == size && fseek(old, 0, SEEK_SET) == 0, "can't read it back");
+        OK(!memcmp(whole + from, tall, sizeof tall), "the weights of the large tiles aren't where they should be");
+        memmove(whole + from, whole + from + sizeof tall, end - from);
+        whole[7] = kind;
+        file_t sum = {.buf = (unsigned char *)whole, .n = end};
+        sum_piece(&sum);
+        OK(fwrite(whole, 1, end, old) == end && fwrite(&sum.sum, 8, 1, old) == 1 && fclose(old) == 0 && !truncate(file, end + 8), "can't write the old file");
+        free(whole);
+        round_now = 0;
+        OK(read_net(file, true) == 1 && round_now == 7 && roads[15]->from == CHAINS && cells[where[1]].w == was[1].w, "can't read a file of kind %c", kind);
+        OK(!tall[300].w && !tall[300].a, "large tiles have weights that aren't in the file");
+    }
     forget_all();
-    OK(write_net(file, &size), "can't write it without roads");
-    char *whole = malloc(size);
-    FILE *old = fopen(file, "r+b");
-    file_t sum = {.buf = (unsigned char *)whole, .n = size - 12};
-    OK(old && fread(whole, 1, size, old) == size && fseek(old, 0, SEEK_SET) == 0, "can't read it back");
-    whole[7] = '1';
-    sum_piece(&sum);
-    OK(fwrite(whole, 1, size - 12, old) == size - 12 && fwrite(&sum.sum, 8, 1, old) == 1 && fclose(old) == 0 && !truncate(file, size - 4), "can't write the old file");
-    free(whole);
-    round_now = 0;
-    OK(read_net(file, true) == 1 && round_now == 7 && roads[15]->from == CHAINS, "can't read a file without roads");
     unlink(file);
     OK(read_net(file, true) == 0, "found a file that isn't there");
     OK(!learned(), "weights are left over");
     unknown = 0;
 }
 
-/* A network from before practice halved large tiles has tables for boards with a 16384 or more, that nothing looks at now.
- * And what it learned from now on has to count for more than what it has seen so far. */
+/* A network from before practice halved large tiles has tables for boards with a 16384 or more, that nothing looks at now. */
 static void check_old_network(void)
 {
     enum { N = 1000 };
     static u32 where[N];
     static cell_t was[N];
-    OK(!drop_unused(), "nothing is learned yet");
     for (int only = 0; only < 3; only++) { /* a large pattern, a small one, or all sorts */
         for (int i = 0; i < N; i++) {
             const set_t *S = &sets[next_random64(&seed) % nsets];
@@ -713,9 +734,8 @@ static void check_old_network(void)
         }
         for (int i = 0; i < N; i++)
             was[i] = cells[where[i]];
-        OK(drop_unused(), "it has tables for a 16384");
-        OK(!drop_unused(), "they are gone now");
-        loosen(0.1f);
+        drop_unused(); /* at every start, and nothing else may change however often that is */
+        drop_unused();
         for (int i = 0; i < N; i++) {
             const cell_t *c = &cells[where[i]];
             int s = 0;
@@ -724,7 +744,7 @@ static void check_old_network(void)
             if (sets[s].from >= 14)
                 OK(!c->w && !c->a && !c->r, "weight %u is still there", where[i]);
             else
-                OK(c->w == was[i].w && c->r == was[i].r && fabsf(size_of(c) / size_of(&was[i]) - 0.1f) < 0.001f, "weight %u is %f, with errors of %g after %g", where[i], c->w, size_of(c), size_of(&was[i]));
+                OK(!memcmp(c, &was[i], sizeof *c), "weight %u is %f, with errors of %g after %g", where[i], c->w, size_of(c), size_of(&was[i]));
         }
         forget_all();
     }
@@ -809,6 +829,29 @@ static void check_progress(void)
     printf("learning: %.0f points at first, %.0f after 1,400 games\n", early, late);
 }
 
+/* Three boards that look the same once they are halved, and that aren't worth the same: practice has to learn that. */
+static void check_alike(void)
+{
+    static const struct { u64 board; float worth; } LIKE[] = {{0x1002000300050bcd, 2000}, {0x1002000300050bce, 1000}, {0x1002000300050bde, 3000}};
+    int which, fresh;
+    for (int i = 0; i < 3; i++)
+        OK(halved_fast(LIKE[i].board, &which) == LIKE[0].board, "board %d looks different", i);
+    forget_all();
+    for (int n = 0; n < 6000; n++) { /* one more move, and then the game is over */
+        const int i = next_random64(&seed) % 3;
+        learn_game((u64[]){LIKE[i].board, 0x1212212112122121}, (float[]){0, LIKE[i].worth}, 2, 1, 0.5f, &seed);
+    }
+    for (int i = 0; i < 3; i++) {
+        u32 ix[LOOKUPS];
+        look_up(halved_fast(LIKE[i].board, &which), ix);
+        const float v = value(ix, &fresh) + tall[which].w;
+        OK(fabsf(v - LIKE[i].worth) < 100, "%016llx is worth %.0f, not %.0f", (long long)LIKE[i].board, v, LIKE[i].worth);
+    }
+    OK(!tall[0].w && !tall[0].a, "a board that isn't halved has a weight for its large tiles");
+    forget_all();
+    OK(!tall[which].w && !tall[which].a, "still knows what the large tiles add");
+}
+
 int main(void)
 {
     build_rows();
@@ -819,6 +862,7 @@ int main(void)
     check_inheritance();
     check_learning();
     check_network_move();
+    check_alike();
     check_tables();
     check_best();
     check_best_ahead();

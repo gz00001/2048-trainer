@@ -137,15 +137,21 @@ static inline int level(u64 b)
 /* 32768 16384 2048 looks like 16384 8192 2048, and like 8192 4096 2048: halving all tiles above a gap changes nothing
  * about which of them can be merged now. The network has practised most with an 8192, so from a 16384 on it gets to see
  * the board halved as often as that takes. Every round of the game, to 32768, 49152, 57344 and so on, then looks like
- * the one it knows best. */
+ * the one it knows best.
+ * But then boards look the same that aren't: 16384 8192 and 16384 4096 are both 8192 4096, though the first is a merge
+ * further. *which says which tiles from a 128 up are really there, 0 for a board that isn't halved. */
 #define HALVE_FROM 14
-static inline u64 halved_fast(u64 b)
+#define TALL_FROM 7
+static inline u64 halved_fast(u64 b, int *which)
 {
+    *which = 0;
     for (int top; (top = max_tile(b)) >= HALVE_FROM;) {
         u32 there = 0;
         int gap = top - 1;
         for (int k = 0; k < 64; k += 4)
             there |= 1u << (b >> k & 15);
+        if (!*which)
+            *which = there >> TALL_FROM;
         while (gap && there >> gap & 1)
             gap--;
         if (!gap)
@@ -226,6 +232,8 @@ typedef struct {
 
 static cell_t *cells;
 static size_t ncells;
+/* what the tiles that are really there add to the value of a halved board. The first one stays 0. */
+static cell_t tall[1 << (16 - TALL_FROM)];
 static set_t sets[MAX_SETS];
 static int nsets, set_of[5];
 /* What a board is worth that nothing is known about. High, so that it tries everything (optimistic learning). */
@@ -381,31 +389,30 @@ static inline float value(const u32 *ix, int *fresh)
 }
 
 /* The best move without looking ahead, or -1: its points plus what the board after it is worth, both as the network sees
- * them, with large tiles halved. *seen is that board and *points are those points: what practice learns from. They have
- * to be the same as in play. Practice used to see the real tiles, and then a move that made a 16384 looked 79,000 points
- * better than waiting one move with it. */
-static inline int network_move(u64 board, const u64 after[4], const int reward[4], u64 *seen, int *points)
+ * them, with large tiles halved. *points are those points: what practice learns from. They have to be the same as in play.
+ * Practice used to see the real tiles, and then a move that made a 16384 looked 79,000 points better than waiting one
+ * move with it. */
+static inline int network_move(u64 board, const u64 after[4], const int reward[4], int *points)
 {
     u64 small[4];
-    int gain[4], best = -1, fresh;
+    int gain[4], which[4], best = -1, fresh;
     u32 ix[4][LOOKUPS];
     float top = 0;
-    all_moves(halved_fast(board), small, gain);
+    all_moves(halved_fast(board, which), small, gain);
     for (int d = 0; d < 4; d++)
         if (reward[d] >= 0) {
-            small[d] = halved_fast(after[d]);
-            look_up(small[d], ix[d]);
+            look_up(halved_fast(after[d], &which[d]), ix[d]);
             fetch(ix[d]);
         }
     for (int d = 0; d < 4; d++) {
         if (reward[d] < 0)
             continue;
-        float v = gain[d] + value(ix[d], &fresh);
+        float v = gain[d] + value(ix[d], &fresh) + tall[which[d]].w;
         if (best < 0 || v > top)
             top = v, best = d;
     }
     if (best >= 0)
-        *seen = small[best], *points = gain[best];
+        *points = gain[best];
     return best;
 }
 
@@ -466,6 +473,26 @@ static inline float learn_board(cell_t *cells, const u32 *ix, float err, float a
     return alpha * err / LOOKUPS * vaddvq_f32(rates);
 }
 
+/* the same for one more weight: a share as large as that of each of the others */
+static inline float learn_one(cell_t *c, float err, float alpha, uint32x4_t *rnd)
+{
+    const u32 n = vgetq_lane_u32(noise(rnd), 0);
+    u32 bits = (u32)c->a << 16;
+    float a, r = c->r / 32767.0f, moved = alpha * err / LOOKUPS;
+    if (err == 0)
+        return 0;
+    memcpy(&a, &bits, 4);
+    if (a != 0)
+        moved *= fabsf(r);
+    a += fabsf(err);
+    r += (err - r * fabsf(err)) / a;
+    memcpy(&bits, &a, 4);
+    c->w += moved;
+    c->a = (bits + (n >> 16)) >> 16;
+    c->r = floorf(r * 32767 + (n & 0xffff) / 65536.0f);
+    return moved;
+}
+
 /* Learn from a finished game, last board first: a board is worth the next move's reward plus the value of the board
  * after that, and the last one nothing. With lambda above 0, part of the later errors is passed on directly.
  * Returns the sum of the squared errors. */
@@ -473,24 +500,28 @@ static inline double learn_game(const u64 *boards, const float *rewards, int n, 
 {
     enum { AHEAD = 3 }; /* boards ahead to load weights for */
     u32 ring[4][LOOKUPS];
+    int which[4];
     u64 r1 = next_random64(seed), r2 = next_random64(seed);
     uint32x4_t rnd = {(u32)r1 | 1, (r1 >> 32) | 1, (u32)r2 | 1, (r2 >> 32) | 1};
     double squares = 0;
     float target = 0;
     for (int t = n - 1; t >= 0 && t > n - 1 - AHEAD; t--) {
-        look_up(boards[t], ring[t & 3]);
+        look_up(halved_fast(boards[t], &which[t & 3]), ring[t & 3]);
         fetch(ring[t & 3]);
     }
     for (int t = n - 1; t >= 0; t--) {
         if (t >= AHEAD) {
-            look_up(boards[t - AHEAD], ring[(t - AHEAD) & 3]);
+            look_up(halved_fast(boards[t - AHEAD], &which[(t - AHEAD) & 3]), ring[(t - AHEAD) & 3]);
             fetch(ring[(t - AHEAD) & 3]);
         }
         int fresh;
-        float v = value(ring[t & 3], &fresh), err = target - v;
+        cell_t *large = &tall[which[t & 3]];
+        float v = value(ring[t & 3], &fresh) + large->w, err = target - v;
         if (fresh)
             inherit(ring[t & 3]);
         v += learn_board(cells, ring[t & 3], err, alpha, &rnd);
+        if (large != tall)
+            v += learn_one(large, err, alpha, &rnd);
         squares += (double)err * err;
         target = rewards[t] + (1 - lambda) * v + lambda * target;
     }
