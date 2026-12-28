@@ -232,11 +232,77 @@ static void check_learning(void)
     OK(fabs(sum / sum_want - 1) < 0.01, "the value reaches %f, not %f", sum, sum_want);
 }
 
+/* The network's own move, for play and for practice. With tiles of 16384 and up both have to see the same halved board, and
+ * count the same points, or a move that makes such a tile seems to be worth far more or less than it is. */
+static void check_network_move(void)
+{
+    for (int n = 0; n < 200000; n++) {
+        const u64 b = some_board(n % 16), small = halved_fast(b);
+        u64 after[4], seen = 0;
+        int reward[4], points = 0, best = -1, fresh, score;
+        float top = 0, v[4];
+        u32 ix[4][LOOKUPS];
+        all_moves(b, after, reward);
+        for (int d = 0; d < 4; d++)
+            if (reward[d] >= 0)
+                look_up(halved_fast(after[d]), ix[d]);
+        for (int d = 0; d < 4 && n % 4 == d; d++) /* some of the weights know something */
+            for (int i = 0; i < LOOKUPS && reward[d] >= 0; i++)
+                cells[ix[d][i]].w = (float)(next_random64(&seed) % 1000) - 400;
+        for (int d = 0; d < 4; d++) {
+            if (reward[d] < 0)
+                continue;
+            slow_move(small, d, &score);
+            v[d] = score + value(ix[d], &fresh);
+            if (best < 0 || v[d] > top)
+                top = v[d], best = d;
+        }
+        const int got = network_move(b, after, reward, &seen, &points);
+        OK(got == best, "%016llx: move %d, not %d", (long long)b, got, best);
+        if (got >= 0) {
+            slow_move(small, got, &score);
+            OK(seen == halved_fast(after[got]), "%016llx: remembers %016llx", (long long)b, (long long)seen);
+            OK(points == score, "%016llx: %d points, not %d", (long long)b, points, score);
+        }
+        for (int d = 0; d < 4 && n % 4 == d; d++)
+            for (int i = 0; i < LOOKUPS && reward[d] >= 0; i++)
+                cells[ix[d][i]] = (cell_t){0, 0, 0};
+    }
+}
+
 /* The endgame tables against the same chances worked out the slow way: for making 8 and 16, where that is quick, and
  * for every board that can come up. */
 static float *slow_known[SHAPES];
 static float slow_chance(u64 b, int T, int shape);
 
+/* Is there a T beside the last cell in place, to its right or below it? */
+static bool slow_beside(u64 b, int T, int shape) { return at(b, IN_PLACE(shape)) >= T || at(b, IN_PLACE(shape) + 3) >= T; }
+/* the chance that one gets there with one more tile on the board, while the large ones stay where they are */
+static float slow_finish(u64 b, int T, int shape)
+{
+    double sum = 0;
+    int empty = 0;
+    if (slow_beside(b, T, shape))
+        return 1;
+    for (int k = 0; k < 16; k++) {
+        if (at(b, k))
+            continue;
+        empty++;
+        for (int tile = 1; tile <= 2; tile++) {
+            bool can = false;
+            for (int d = 0; d < 4; d++) {
+                int score;
+                u64 after = slow_move(b | (u64)tile << 4 * k, d, &score);
+                bool still = slow_beside(after, T, shape);
+                for (int c = 0; c < IN_PLACE(shape); c++)
+                    still &= at(after, c) == at(b, c);
+                can |= still;
+            }
+            sum += can * (tile == 1 ? 0.9 : 0.1);
+        }
+    }
+    return empty ? sum / empty : 0;
+}
 /* after a move that left every large tile where it belongs */
 static float slow_home(u64 b, int T, int shape)
 {
@@ -246,7 +312,7 @@ static float slow_home(u64 b, int T, int shape)
     if (!made)
         return slow_chance(b, T, shape);
     if (shape != FIVE)
-        return 1;
+        return slow_finish(b, T, shape);
     /* the first of two; six are in place now */
     return made == 1 && at(b, 5) == T ? slow_chance((b & ~FIXED[SIX]) | STAND_IN[SIX], T, SIX) : 0;
 }
@@ -263,13 +329,13 @@ static float slow_best(u64 full, int T, int shape, bool away)
             continue;
         for (int c = 0; c < IN_PLACE(shape); c++)
             home &= at(after, c) == at(STAND_IN[shape], c);
-        if (!home) { /* or as in a mirror, in any order */
+        if (!home && shape == FIVE) { /* or as in a mirror: not with more of them, where the smallest would be elsewhere */
             u64 m = 0;
             home = true;
             for (int c = 0; c < 16; c++)
                 m |= (u64)at(after, c ^ 3) << 4 * c;
             for (int c = 0; c < IN_PLACE(shape); c++)
-                home &= at(m, c) >= (shape == FIVE ? 11 : 10);
+                home &= at(m, c) >= 11;
             if (home)
                 after = (m & ~FIXED[shape]) | STAND_IN[shape];
         }
@@ -454,6 +520,34 @@ static void check_best(void)
     }
     tests_made = 0;
 }
+/* Once networks are tested looking ahead before they are saved, that decides: the newest one, unless it is clearly worse
+ * than the last few. One lucky test must not stand in the way of every network after it. */
+static void check_best_ahead(void)
+{
+    static const struct { double avg, err; bool good; } saves[] = {
+        {480, 8, false}, /* the first: nothing to compare with but the plain tests, and there an older one was better */
+        {473, 8, true},  /* within the error */
+        {492, 8, true},  /* a lucky one */
+        {478, 8, true},  /* no worse than the three before it, though worse than that one */
+        {479, 8, true}, {481, 8, true},
+        {470, 8, false}, /* 481 +- 4 before it */
+        {487, 8, true}};
+    static test_t some[20];
+    tests = some;
+    tests_made = 0;
+    tests[tests_made++] = (test_t){.avg = 407, .best = RECORD | KEPT};
+    for (int i = 0; i < 8; i++) {
+        tests[tests_made++] = (test_t){.avg = 390 - i};
+        OK(last_plain() == &tests[tests_made - 1], "the last test is one that doesn't look ahead");
+        OK(!beats_kept(), "save %d: the plain test isn't better", i);
+        tests[tests_made++] = (test_t){.avg = saves[i].avg, .err = saves[i].err, .best = LOOKED};
+        OK(last_plain() == &tests[tests_made - 2], "that is still the last one");
+        OK(worth_keeping() == saves[i].good, "save %d: should it become the best network?", i);
+        if (saves[i].good)
+            tests[tests_made - 2].best |= KEPT;
+    }
+    tests_made = 0;
+}
 
 static void check_files(void)
 {
@@ -599,6 +693,43 @@ static void check_files(void)
     unknown = 0;
 }
 
+/* A network from before practice halved large tiles has tables for boards with a 16384 or more, that nothing looks at now.
+ * And what it learned from now on has to count for more than what it has seen so far. */
+static void check_old_network(void)
+{
+    enum { N = 1000 };
+    static u32 where[N];
+    static cell_t was[N];
+    OK(!drop_unused(), "nothing is learned yet");
+    for (int only = 0; only < 3; only++) { /* a large pattern, a small one, or all sorts */
+        for (int i = 0; i < N; i++) {
+            const set_t *S = &sets[next_random64(&seed) % nsets];
+            const bool large = only == 2 ? i % 2 : !only;
+            where[i] = large ? S->at + next_random64(&seed) % ((size_t)S->tab * LARGE) : S->small + next_random64(&seed) % (SMALL << 16);
+            const float size = exp2f(next_random64(&seed) % 40);
+            u32 bits;
+            memcpy(&bits, &size, 4);
+            cells[where[i]] = (cell_t){i + 1, bits >> 16, i - 500};
+        }
+        for (int i = 0; i < N; i++)
+            was[i] = cells[where[i]];
+        OK(drop_unused(), "it has tables for a 16384");
+        OK(!drop_unused(), "they are gone now");
+        loosen(0.1f);
+        for (int i = 0; i < N; i++) {
+            const cell_t *c = &cells[where[i]];
+            int s = 0;
+            while (s + 1 < nsets && (where[i] < sets[0].at ? where[i] >= sets[s + 1].small : where[i] >= sets[s + 1].at))
+                s++;
+            if (sets[s].from >= 14)
+                OK(!c->w && !c->a && !c->r, "weight %u is still there", where[i]);
+            else
+                OK(c->w == was[i].w && c->r == was[i].r && fabsf(size_of(c) / size_of(&was[i]) - 0.1f) < 0.001f, "weight %u is %f, with errors of %g after %g", where[i], c->w, size_of(c), size_of(&was[i]));
+        }
+        forget_all();
+    }
+}
+
 /* which road leads to the next tile that a board needs, and what that road gets to see */
 static void check_roads(void)
 {
@@ -687,9 +818,12 @@ int main(void)
     check_look_up();
     check_inheritance();
     check_learning();
+    check_network_move();
     check_tables();
     check_best();
+    check_best_ahead();
     check_files();
+    check_old_network();
     check_roads();
     check_progress();
     printf("all good\n");

@@ -27,8 +27,8 @@ static float by_table(const road_t *R, u64 b, int length)
         return -1;
     for (int turn = 0; turn < 8; turn++) {
         const u64 x = turned(b, turn);
-        /* the smallest one where another can get to it, as in bot.c */
-        if (at_least(x, last_code(length)) != (FIXED[shape] & 0x8888888888888888ULL) || cells_with(x, last_code(length)) < 1ULL << 4 * (shape == FIVE ? 4 : 2))
+        /* the smallest one in the last of these cells, as in bot.c */
+        if (at_least(x, last_code(length)) != (FIXED[shape] & 0x8888888888888888ULL) || cells_with(x, last_code(length)) != 1ULL << 4 * (length - 1))
             continue;
         best = fmaxf(best, chance(x, T, shape, &none));
     }

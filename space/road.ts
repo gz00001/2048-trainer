@@ -261,13 +261,9 @@ export class Road {
     let best = -1;
     if (!table) return best;
     for (let turn = 0; turn < 8; turn++) {
-      let six = 0, reached = false;
-      for (let i = 0; i < 6; i++) {
-        const tile = b[turned(i, turn)]!;
-        if (tile >= 13) six++;
-        if (tile === 13 && i >= 2) reached = true;
-      }
-      if (six < 6 || !reached) continue;
+      let six = b[turned(5, turn)] === 13; // the smallest
+      for (let i = 0; i < 5; i++) six &&= b[turned(i, turn)]! > 13;
+      if (!six) continue;
       let high = 0, low = 0;
       for (let k = 7; k >= 0; k--) {
         high = (high << 4) | b[turned(k, turn)]!;

@@ -129,14 +129,22 @@ static void check_wall(void)
     free(m.seen);
 }
 
-/* Following the tables must work as often as they promise, in every turn of the board. It has worked when seven tiles are
- * T or larger: the six in place and a new one, or the five and two new ones; or eight, with seven in place. */
+/* is one tile T beside another? */
+static bool touch(u64 b, int T)
+{
+    for (int k = 0; k < 16; k++)
+        if (cell_of(b, k) == T && ((k % 4 < 3 && cell_of(b, k + 1) == T) || (k < 12 && cell_of(b, k + 4) == T)))
+            return true;
+    return false;
+}
+/* Following the tables must work as often as they promise, in every turn of the board. It has worked when there are two T
+ * side by side. If the second one was made somewhere else, one more tile may come first. */
 static void check_promise(const char *what, u64 start, int T, int shape, wall_t wall)
 {
     enum { GAMES = 40000 };
     u64 none = 0;
     float promised = chance(start, T, shape, &none);
-    int worked = 0, wanted = shape == FIVE ? 7 : IN_PLACE(shape) + 1;
+    int worked = 0, wanted = shape == FIVE ? 7 : IN_PLACE(shape) + 1; /* tiles of T or larger, with both T there */
     for (int g = 0; g < GAMES; g++) {
         u64 b = turned(start, g % 8), after[4];
         int reward[4], move, top = max_tile(b);
@@ -154,16 +162,21 @@ static void check_promise(const char *what, u64 start, int T, int shape, wall_t 
             b = after[move];
             OK(max_tile(b) == top, "%s: moves the largest tile", what);
             OK(here.cell < 0 || cell_of(b, here.cell) == here.label, "%s: moves the 65536", what);
-            if (__builtin_popcountll(at_least(b, T)) == wanted) {
-                worked++;
+            if (__builtin_popcountll(at_least(b, T)) >= wanted) { /* one more if a move made two */
+                bool can = touch(b, T);
+                if (!can) {
+                    all_moves(spawn_fast(b, &seed), after, reward);
+                    for (int d = 0; d < 4; d++)
+                        can |= allowed(after[d], reward[d], here) && touch(after[d], T);
+                }
+                worked += can;
                 break;
             }
         }
     }
     float share = (float)worked / GAMES;
     printf("%s: promised %.1f%%, worked %.1f%%\n", what, 100 * promised, 100 * share);
-    /* With five in place, play has always come out about 0.7 points below the promise; why is not known yet. */
-    float margin = 4 * sqrtf(promised * (1 - promised) / GAMES) + 0.002f + (shape == FIVE ? 0.01f : 0);
+    float margin = 4 * sqrtf(promised * (1 - promised) / GAMES) + 0.002f;
     OK(promised > 0.05 && fabsf(share - promised) < margin, "that's not what it promised");
 }
 
@@ -174,7 +187,7 @@ static void check_table_moves(void)
     hopeless = 0;
     build_tables(4, false);
     check_promise("six in place, making a 32", BOARD(32768, 16384, 8192, 4096, 2048, 32, 2), 5, SIX, NO_WALL);
-    check_promise("six in another order", BOARD(8192, 16384, 32, 4096, 2048, 32768, 2), 5, SIX, NO_WALL);
+    check_promise("six in another order", BOARD(8192, 16384, 2048, 4096, 32768, 32, 2), 5, SIX, NO_WALL);
     check_promise("five in place, making a 16 twice", BOARD(32768, 16384, 8192, 4096, 32, 0, 2), 4, FIVE, NO_WALL);
     /* a 65536 in the corner, written as a 1024, which is nowhere else and can't be made here */
     check_promise("seven in place with a 65536, making a 32", walled(BOARD(0, 32768, 16384, 8192, 4096, 2048, 32, 0, 0, 2), 0, 10), 5, SEVEN, (wall_t){0, 10});
@@ -188,6 +201,7 @@ static void check_table_moves(void)
         {"two alike", BOARD(32768, 16384, 8192, 4096, 4096, 32)},
         {"a larger tile elsewhere", BOARD(32768, 16384, 8192, 4096, 2048, 32, 0, 0, 0, 64)},
         {"the smallest in the corner", BOARD(32, 16384, 8192, 4096, 2048, 32768, 2, 4)},
+        {"the smallest in the first row", BOARD(8192, 16384, 32, 4096, 2048, 32768, 2)},
         {"nothing in place", BOARD(2, 4, 2, 0, 8)},
     };
     for (size_t i = 0; i < sizeof no / sizeof *no; i++) {

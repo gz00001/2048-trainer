@@ -51,7 +51,7 @@ test("the last part of the network starts by itself, learns and is in the same f
   const dir = join(work, "roads"), run = join(work, "roads-run"), copy = join(work, "roads.net");
   mkdirSync(run);
   const start = () => {
-    const p = spawn(build("train"), ["--dir", dir, "--status", join(run, "status.json"), "--roads", "10,11", "--threads", "2", "--round", "1", "--test-games", "200", "--head-start", "0.2", "--tables", "0", "--save-hours", "0", "--max-temp", "200"]);
+    const p = spawn(build("train"), ["--dir", dir, "--status", join(run, "status.json"), "--roads", "10,11", "--threads", "2", "--round", "1", "--test-games", "200", "--head-start", "0.2", "--tables", "0", "--look-games", "0", "--save-hours", "0", "--max-temp", "200"]);
     let said = "";
     p.stdout.on("data", (d) => (said += d));
     const ended = new Promise<number | null>((done) => p.on("exit", done));
@@ -86,7 +86,7 @@ test("the trainer trains, reports, pauses, saves and carries on", opts, async ()
   const history = () => JSON.parse(readFileSync(join(run, "history.json"), "utf8"));
   const start = (...more: string[]) => {
     rmSync(statusFile, { force: true });
-    const p = spawn(program, ["--dir", dir, "--status", statusFile, "--threads", "2", "--round", "0.5", "--test-games", "40", "--max-temp", "200", "--tables", "0", ...more]);
+    const p = spawn(program, ["--dir", dir, "--status", statusFile, "--threads", "2", "--round", "0.5", "--test-games", "40", "--look-games", "0", "--max-temp", "200", "--tables", "0", ...more]);
     let said = "";
     p.stdout.on("data", (d) => (said += d));
     p.stderr.on("data", (d) => (said += d));
@@ -176,6 +176,33 @@ test("the trainer trains, reports, pauses, saves and carries on", opts, async ()
     assert.match(r.stdout, /best\.net can't be read either/);
     assert.ok(readFileSync(latest).equals(left), "it leaves the damaged file alone");
   }
+});
+
+test("the trainer tests a network looking ahead before it saves it, and keeps the newest unless it is clearly worse", opts, async () => {
+  const dir = join(work, "ahead"), run = join(work, "ahead-run"), read = (file: string) => JSON.parse(readFileSync(file, "utf8"));
+  mkdirSync(run);
+  const start = () => {
+    const p = spawn(build("train"), ["--dir", dir, "--status", join(run, "status.json"), "--threads", "2", "--round", "0.5", "--test-games", "40", "--look-games", "40", "--save-hours", "0", "--max-temp", "200", "--tables", "0"]);
+    let said = "";
+    p.stdout.on("data", (d) => (said += d));
+    const ended = new Promise<number | null>((done) => p.on("exit", done));
+    return { said: () => said, stop: () => (p.kill("SIGTERM"), ended) };
+  };
+  const ahead = (said: string) => [...said.matchAll(/looking one tile ahead: ([\d,]+) \+- [\d,]+/g)].map((m) => Number(m[1]!.replaceAll(",", "")));
+  let t = start();
+  await until("four saves", () => (t.said().match(/saved everything/g) ?? []).length >= 4, 60_000);
+  assert.equal(await t.stop(), 0);
+  const tests = read(join(run, "history.json")), { look } = read(join(run, "status.json"));
+  assert.ok(ahead(t.said()).length >= 4, t.said());
+  assert.equal(Math.round(look.avg), ahead(t.said()).at(-1));
+  assert.ok(look.avg > 1.2 * tests.at(-1).avg, `looking ahead should help: ${look.avg} against ${tests.at(-1).avg}`);
+  assert.ok(tests.every((x: { avg: number }, i: number) => !i || x.avg !== look.avg), "the other tests are a list of their own");
+  assert.ok(existsSync(join(dir, "best.net")), "there is a best network");
+  rmSync(join(run, "status.json"));
+  t = start();
+  await until("the status after a restart", () => existsSync(join(run, "status.json")) && read(join(run, "status.json")).mode === "training");
+  assert.ok(read(join(run, "status.json")).look, "it knows that test after a restart");
+  assert.equal(await t.stop(), 0);
 });
 
 test("the trainer waits while the processor is too hot", opts, async () => {

@@ -31,6 +31,7 @@ typedef struct {
 } test_t;
 #define RECORD 1 /* the best score so far */
 #define KEPT 2   /* best.net is the network that was saved after this test */
+#define LOOKED 4  /* a test that looks ahead, as the player does, right before a save */
 
 /* what the file holds besides the weights */
 static test_t *tests;
@@ -40,14 +41,35 @@ static double done_in_round;
 
 /* Is the network better than the one in best.net, going by the last test of each? Not the same as a record: most
  * records are never saved, because there are many tests between two saves. */
+static inline test_t *last_plain(void) /* the last test that doesn't look ahead, or NULL */
+{
+    for (int i = tests_made; i--;)
+        if (!(tests[i].best & LOOKED))
+            return &tests[i];
+    return NULL;
+}
 static inline bool beats_kept(void)
 {
-    if (!tests_made)
+    const test_t *last = last_plain();
+    if (!last)
         return false;
     for (int i = tests_made; i--;)
         if (tests[i].best & KEPT)
-            return tests[tests_made - 1].avg > tests[i].avg;
+            return last->avg > tests[i].avg;
     return true;
+}
+/* The same for a network that was just tested looking ahead. Between two saves there is less to win than such a test can
+ * tell, and the best of many tests is only the luckiest. So it is the newest network, unless that is clearly worse than the
+ * last few that were saved. */
+static inline bool worth_keeping(void)
+{
+    const test_t *t = &tests[tests_made - 1];
+    double sum = 0, squares = 0;
+    int n = 0;
+    for (int i = tests_made - 1; i-- && n < 5;)
+        if (tests[i].best & LOOKED)
+            sum += tests[i].avg, squares += tests[i].err * tests[i].err, n++;
+    return n ? t->avg > sum / n - sqrt(squares / n / n + t->err * t->err) : beats_kept();
 }
 
 #define MAGIC 0x3254454E38343032ULL     /* "2048NET2" */
@@ -311,6 +333,42 @@ static inline void forget_all(void)
             road_t *R = roads[goal];
             madvise(R->cells ? (void *)R->cells : (void *)R->weights, R->ncells * (R->cells ? sizeof *R->cells : sizeof *R->weights), MADV_DONTNEED);
             know_nothing(R);
+        }
+}
+
+/* Boards with a 16384 or more are halved before anything is looked up. Only networks from before practice did that too have
+ * tables for those boards: give their memory back. Returns if there were any. */
+static inline bool drop_unused(void)
+{
+    int first = 0;
+    size_t i;
+    while (first < nsets && sets[first].from < HALVE_FROM)
+        first++;
+    if (first == nsets)
+        return false;
+    for (i = sets[first].at; i < ncells && !cells[i].a; i++)
+        ;
+    bool any = i < ncells;
+    for (i = sets[first].small; i < sets[0].at; i++) {
+        any |= cells[i].a != 0;
+        cells[i] = (cell_t){0, 0, 0};
+    }
+    const uintptr_t page = sysconf(_SC_PAGESIZE), from = (uintptr_t)(cells + sets[first].at), whole = (from + page - 1) / page * page;
+    memset((void *)from, 0, whole - from);
+    madvise((void *)whole, (uintptr_t)(cells + ncells) - whole, MADV_DONTNEED);
+    return any;
+}
+/* Count what every weight has seen so far for less, so that it can follow when boards turn out to be worth something else */
+static inline void loosen(float part)
+{
+    for (size_t i = 0; i < ncells; i++)
+        if (cells[i].a) {
+            u32 bits = (u32)cells[i].a << 16;
+            float size;
+            memcpy(&size, &bits, 4);
+            size *= part;
+            memcpy(&bits, &size, 4);
+            cells[i].a = (bits >> 16) + (bits >> 15 & 1);
         }
 }
 

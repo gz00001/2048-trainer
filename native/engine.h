@@ -380,6 +380,35 @@ static inline float value(const u32 *ix, int *fresh)
 #endif
 }
 
+/* The best move without looking ahead, or -1: its points plus what the board after it is worth, both as the network sees
+ * them, with large tiles halved. *seen is that board and *points are those points: what practice learns from. They have
+ * to be the same as in play. Practice used to see the real tiles, and then a move that made a 16384 looked 79,000 points
+ * better than waiting one move with it. */
+static inline int network_move(u64 board, const u64 after[4], const int reward[4], u64 *seen, int *points)
+{
+    u64 small[4];
+    int gain[4], best = -1, fresh;
+    u32 ix[4][LOOKUPS];
+    float top = 0;
+    all_moves(halved_fast(board), small, gain);
+    for (int d = 0; d < 4; d++)
+        if (reward[d] >= 0) {
+            small[d] = halved_fast(after[d]);
+            look_up(small[d], ix[d]);
+            fetch(ix[d]);
+        }
+    for (int d = 0; d < 4; d++) {
+        if (reward[d] < 0)
+            continue;
+        float v = gain[d] + value(ix[d], &fresh);
+        if (best < 0 || v > top)
+            top = v, best = d;
+    }
+    if (best >= 0)
+        *seen = small[best], *points = gain[best];
+    return best;
+}
+
 #ifdef WITH_NEON
 /* ---- learning ---- */
 

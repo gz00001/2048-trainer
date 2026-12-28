@@ -1,11 +1,14 @@
 /**
- * Exact endgame tables, as in native/endgame.h, for a web page: the chance of making another tile T while the six
- * largest tiles stay where they are, T being the smallest of them:
+ * Exact endgame tables, as in native/endgame.h, for a web page: the chance of joining another tile T with F while the six
+ * largest tiles stay where they are, F being the smallest of them:
  *
  *   A B C D
  *   E F . .
  *   . . . .
  *   . . . .
+ *
+ * It counts once the new T is beside F: the next move joins them, and after that the rest falls together. A T made
+ * anywhere else counts for the chance that it gets there with one more tile on the board.
  *
  * A move may shift one of them if the next move puts it back. Every board that can come up from an empty start is worked
  * out once and kept. Each new tile adds to the sum, so no board can come back and a plain depth-first walk is enough.
@@ -54,7 +57,7 @@ for (let v = 0; v < 65536; v++) {
 const column = (high: number, low: number, x: number) => ((high >>> x) & 15) | ((high >>> (12 + x)) & 0xf0) | (((low >>> x) & 15) << 8) | (((low >>> (16 + x)) & 15) << 12);
 
 /** the boards after the four moves, as pairs: up, right, down, left. One that doesn't change can't be made. */
-const after = new Int32Array(8);
+const after = new Int32Array(8), moves = new Int32Array(8);
 function allMoves(high: number, low: number): void {
   const a = column(high, low, 0), b = column(high, low, 4), c = column(high, low, 8), d = column(high, low, 12);
   after[0] = upHigh[a]! | (upHigh[b]! << 4) | (upHigh[c]! << 8) | (upHigh[d]! << 12);
@@ -66,12 +69,6 @@ function allMoves(high: number, low: number): void {
   after[6] = rowLeft[high & 0xffff]! | (rowLeft[high >>> 16]! << 16);
   after[7] = rowLeft[low & 0xffff]! | (rowLeft[low >>> 16]! << 16);
 }
-function mirrored(x: number): number {
-  x = ((x & 0x0f0f0f0f) << 4) | ((x >>> 4) & 0x0f0f0f0f);
-  return ((x & 0x00ff00ff) << 8) | ((x >>> 8) & 0x00ff00ff);
-}
-/** are all six cells taken by large tiles? */
-const allLarge = (high: number) => ((high >>> 3) & ((high >>> 2) | (high >>> 1)) & 0x111111) === 0x111111;
 
 // a chance is kept in 11 bits as 1 + 2046 times its square root: the chances of the last tiles need fine steps
 const DECODED = Float64Array.from({ length: 2048 }, (_, c) => (c ? ((c - 1) / 2046) ** 2 : 0));
@@ -132,9 +129,34 @@ export class Table {
     return this.T === 8 ? ((high & 0x88000000) | (low & 0x88888888)) !== 0 : (((high >>> 3) & high & 0x11000000) | ((low >>> 3) & low & 0x11111111)) !== 0;
   }
 
+  /** There is a T outside the six. Does it get beside the one in F? */
+  private finish(high: number, low: number): number {
+    if (this.beside(high, low)) return 1;
+    const six = high & IN_PLACE;
+    let sum = 0, empty = 0;
+    for (let k = 6; k < 16; k++) {
+      const shift = (k & 7) * 4;
+      if (((k < 8 ? high : low) >>> shift) & 15) continue;
+      empty++;
+      for (let tile = 1; tile <= 2; tile++) {
+        allMoves(k < 8 ? high | (tile << shift) : high, k < 8 ? low : low | (tile << shift));
+        for (let d = 0; d < 8; d += 2)
+          if ((after[d]! & IN_PLACE) === six && this.beside(after[d]!, after[d + 1]!)) {
+            sum += tile === 1 ? 0.9 : 0.1;
+            break;
+          }
+      }
+    }
+    return empty ? sum / empty : 0;
+  }
+  /** is there a T to the right of F or below it? */
+  private beside(high: number, low: number): boolean {
+    return ((high >>> 24) & 15) >= this.T || ((low >>> 4) & 15) >= this.T;
+  }
+
   /** The chance for a board after a move, with its six in place. A board that isn't in a finished table has none. */
   chance(high: number, low: number, depth = 0): number {
-    if (this.made(high, low)) return 1;
+    if (this.made(high, low)) return this.finish(high, low);
     const n = this.number(high, low), c = this.find(n);
     return c ? DECODED[c]! : this.making ? this.workOut((high & ~IN_PLACE) | STAND_IN, low, n, depth) : 0;
   }
@@ -159,11 +181,9 @@ export class Table {
     }
     return empty ? sum / empty : 0;
   }
-  /** its chance if the six are back in place, as they were or as in a mirror */
+  /** its chance if the six are back in place */
   private home(high: number, low: number, depth: number): number {
-    if ((high & IN_PLACE) === STAND_IN) return this.chance(high, low, depth);
-    const m = mirrored(high);
-    return allLarge(m) ? this.chance(m, mirrored(low), depth) : 0;
+    return (high & IN_PLACE) === STAND_IN ? this.chance(high, low, depth) : 0;
   }
 
   // what each depth of the walk is still busy with
@@ -193,23 +213,19 @@ export class Table {
         const h = k < 8 ? high | (tile << shift) : high, l = k < 8 ? low : low | (tile << shift);
         let top = 0;
         allMoves(h, l);
+        moves.set(after); // finish() needs `after` too
         for (let d = 0; d < 8; d += 2) {
-          let ah = after[d]!, al = after[d + 1]!;
+          const ah = moves[d]!, al = moves[d + 1]!;
           if (ah === h && al === l) continue;
           if ((ah & IN_PLACE) !== STAND_IN) {
-            const m = mirrored(ah);
-            if (!allLarge(m)) {
-              const i = o + 3 * away++;
-              out[i] = ah;
-              out[i + 1] = al;
-              out[i + 2] = tiles;
-              continue;
-            }
-            ah = (m & ~IN_PLACE) | STAND_IN;
-            al = mirrored(al);
+            const i = o + 3 * away++;
+            out[i] = ah;
+            out[i + 1] = al;
+            out[i + 2] = tiles;
+            continue;
           }
           if (this.made(ah, al)) {
-            top = 1;
+            if (top < 1) top = Math.max(top, this.finish(ah, al));
             continue;
           }
           const n = this.number(ah, al), c = this.find(n);

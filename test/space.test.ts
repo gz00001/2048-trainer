@@ -43,12 +43,8 @@ test("tiles move as in src/core", () => {
 
 test("the endgame tables hold the exact chances", () => {
   const SIX = [10, 11, 12, 13, 14, 15];
-  /** the board as the tables see it if the six are in place, also in a mirror */
-  const home = (b: Uint8Array): Uint8Array | null => {
-    if (SIX.every((tile, k) => b[k] === tile)) return b;
-    const m = b.map((_, k) => b[(k & 12) + 3 - (k & 3)]!);
-    return m.subarray(0, 6).every((tile) => tile >= 10) ? Uint8Array.from([...SIX, ...m.subarray(6)]) : null;
-  };
+  // when the second row slides to the right, the six aren't in place in a mirror: the fifth and the sixth have swapped places
+  const home = (b: Uint8Array) => SIX.every((tile, k) => b[k] === tile);
   /** the average over every tile that can come of the best that `worth` finds */
   const average = (b: Uint8Array, worth: (after: Uint8Array) => number) => {
     let sum = 0, empty = 0;
@@ -67,17 +63,17 @@ test("the endgame tables hold the exact chances", () => {
   };
   const packed = (b: Uint8Array, from: number) => b.subarray(from, from + 8).reduceRight((x, tile) => (x << 4) | tile, 0);
 
-  for (const [T, rest] of [[8, [0, 4, 7, 0, 7, 4, 4, 6, 2, 1]], [8, [0, 6, 7, 4, 6, 6, 3, 0, 6, 1]], [9, [4, 5, 7, 8, 0, 0, 8, 5, 2, 0]], [9, [8, 0, 5, 0, 7, 6, 7, 7, 1, 3]]] as [number, number[]][]) {
+  for (const [T, rest] of [[8, [0, 4, 7, 0, 7, 4, 4, 6, 2, 1]], [8, [0, 6, 7, 4, 6, 6, 3, 0, 6, 1]], [9, [4, 5, 7, 8, 0, 0, 8, 5, 2, 0]], [9, [8, 0, 5, 0, 7, 6, 7, 7, 1, 3]], [8, [0, 0, 2, 1, 7, 6, 0, 7, 6, 5]]] as [number, number[]][]) {
     const known = new Map<string, number>();
+    /** the second T is beside the first one, which is the sixth: the next move joins them */
+    const beside = (b: Uint8Array) => b[6] === T || b[9] === T;
     const chance = (b: Uint8Array): number => {
-      if (b.subarray(6).includes(T)) return 1;
+      // a second T somewhere else has to get there with one more tile on the board
+      if (b.subarray(6).includes(T)) return beside(b) ? 1 : average(b, (after) => (home(after) && beside(after) ? 1 : 0));
       const key = b.join();
       let c = known.get(key);
       if (c === undefined) {
-        c = average(b, (after) => {
-          const back = home(after);
-          return back ? chance(back) : average(after, (again) => { const there = home(again); return there ? chance(there) : 0; });
-        });
+        c = average(b, (after) => (home(after) ? chance(after) : average(after, (again) => (home(again) ? chance(again) : 0))));
         known.set(key, c);
       }
       return c;
@@ -102,8 +98,8 @@ test("the player makes the move that the tables like best, in every turn of the 
   const player = new Player(), table = new Table(8, new Uint32Array(3e6));
   read(player, nothing());
   player.tables.push(table);
-  // 128 and 128 side by side at the end: right or left makes a 256, though it takes the six out of place for a moment
-  const board = [13, 12, 11, 10, 9, 8, 7, 7, 1, 2, 1, 2, 2, 1, 2, 1];
+  // 128 and 128 side by side below the 256: only left makes another one beside it
+  const board = [13, 12, 11, 10, 9, 8, 1, 2, 2, 7, 7, 1, 1, 2, 1, 2];
   const after = new Uint8Array(16), without = new Player();
   read(without, nothing());
   for (let turn = 0; turn < 8; turn++) {
@@ -117,7 +113,8 @@ test("the player makes the move that the tables like best, in every turn of the 
     const d = player.choose(b);
     assert.ok(player.byTable, `turn ${turn}`);
     move(b, d, after);
-    assert.equal(after.filter((tile) => tile === 8).length, 2, `turn ${turn}: ${d}`);
+    const [one, two] = [after.indexOf(8), after.lastIndexOf(8)];
+    assert.ok(two - one === 4 || (two - one === 1 && two % 4 > 0), `turn ${turn}: ${d} puts them at ${one} and ${two}`);
     // without the table the network plays
     assert.ok(without.choose(b) >= 0 && !without.byTable);
   }

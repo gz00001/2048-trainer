@@ -11,6 +11,7 @@
  * --save-hours  how often to save (default 2)
  * --round       practice moves between two tests, in millions (default 250)
  * --test-games  how many games a test has (default 2000)
+ * --look-games  and the test before a save (default 400, 0 is none)
  *
  * --late        how much of the practice goes to the roads to a 16384, a 32768 and a 65536 (default 0.5)
  * --tables      how many GB the exact endgame tables for those may take (default 0.75, 0 is none)
@@ -23,8 +24,9 @@
  * directly with the champion on the site.
  *
  * Everything runs in memory. Every --save-hours it writes all it has learned to DIR/latest.net, and also when it is
- * stopped (SIGTERM), and a restart carries on from there. DIR/best.net is the best of the networks it has saved. Either
- * file is the whole network.
+ * stopped (SIGTERM), and a restart carries on from there. Either file is the whole network. Before a save it also plays
+ * games looking one tile ahead, as bot.c does, because more practice can help those and not the others. DIR/best.net is
+ * the newest network that wasn't clearly worse there than the ones before it.
  *
  * For a window or a script that watches it, the folder of --status also holds history.json (every test so far), and
  * an empty file put there asks for something:
@@ -34,6 +36,7 @@
  */
 #define _GNU_SOURCE
 #include "late.h"
+#include "play.h"
 #include <libgen.h>
 #include <pthread.h>
 #include <signal.h>
@@ -61,6 +64,8 @@ typedef struct {
     int test, test_score, test_moves, test_tile;
     u64 test_board;
     u32 test_seed;
+    uint8_t test_cells[16]; /* the board of a game that looks ahead: it can have a 65536 */
+    mind_t mind;
     /* since the last look */
     _Atomic long moves, games, points;
 } worker_t;
@@ -68,7 +73,7 @@ typedef struct {
 /* ---- settings and state ---- */
 static const char *dir, *status_file;
 static char latest_file[4096], best_file[4096], state_file[4096], history_file[4096], pause_file[4096], save_file[4096];
-static int threads = 3, ntest = 2000;
+static int threads = 3, ntest = 2000, nlook = 400;
 static double max_temp = 70, save_hours = 2, round_moves = 250e6, late_part = 0.5, gigabytes = 0.75;
 static float full_alpha = 1, alpha = 1, lambda = 0.5;
 static bool settles = true;
@@ -116,32 +121,10 @@ static const char *points(double n) /* 1234567 -> "1,234,567"; good for four at 
 /* ---- playing ---- */
 static pthread_barrier_t gate; /* the threads and the main one meet here before and after working */
 static atomic_bool go;
-static bool testing;
+static enum { PRACTICE, PLAIN_TEST, LOOK_TEST } job;
+static int games_to_test;
 static atomic_int next_test, tests_done;
 static result_t *results;
-
-/* the best move without looking ahead: its reward plus what the board after it is worth */
-static inline int choose(u64 board, u64 after[4], int reward[4])
-{
-    u32 ix[4][LOOKUPS];
-    all_moves(board, after, reward);
-    for (int d = 0; d < 4; d++) {
-        if (reward[d] < 0)
-            continue;
-        look_up(after[d], ix[d]);
-        fetch(ix[d]);
-    }
-    int best = -1, fresh;
-    float top = 0;
-    for (int d = 0; d < 4; d++) {
-        if (reward[d] < 0)
-            continue;
-        float v = reward[d] + value(ix[d], &fresh);
-        if (best < 0 || v > top)
-            top = v, best = d;
-    }
-    return best;
-}
 
 static void new_game(worker_t *w)
 {
@@ -152,11 +135,13 @@ static void new_game(worker_t *w)
 
 static void practise(worker_t *w)
 {
-    u64 after[4];
-    int reward[4], d = w->length < LONGEST ? choose(w->board, after, reward) : -1;
+    u64 after[4], seen;
+    int reward[4], points, d;
+    all_moves(w->board, after, reward);
+    d = w->length < LONGEST ? network_move(w->board, after, reward, &seen, &points) : -1;
     if (d >= 0) {
-        w->boards[w->length] = after[d];
-        w->rewards[w->length++] = reward[d];
+        w->boards[w->length] = seen;
+        w->rewards[w->length++] = points;
         w->score += reward[d];
         w->board = spawn_fast(after[d], &w->seed);
         for (int i = 0; i < nlate && reward[d] >= 16; i++)
@@ -173,13 +158,15 @@ static void practise(worker_t *w)
 static bool next_test_game(worker_t *w)
 {
     int i = atomic_load(&next_test);
-    while (i < ntest && !atomic_compare_exchange_weak(&next_test, &i, i + 1))
+    while (i < games_to_test && !atomic_compare_exchange_weak(&next_test, &i, i + 1))
         ;
-    w->test = i < ntest ? i : -1;
+    w->test = i < games_to_test ? i : -1;
     if (w->test < 0)
         return false;
     w->test_seed = mix_seed(20481, 7, i); /* the site's games, and on */
     w->test_board = spawn(spawn(0, &w->test_seed), &w->test_seed);
+    for (int k = 0; k < 16; k++)
+        w->test_cells[k] = w->test_board >> 4 * k & 15;
     w->test_score = w->test_moves = w->test_tile = 0;
     return true;
 }
@@ -206,6 +193,25 @@ static bool play_test(worker_t *w)
     return true;
 }
 
+/* the same with the player's lookahead, tables and all */
+static bool play_look_test(worker_t *w)
+{
+    if (w->test < 0 && !next_test_game(w))
+        return false;
+    bool by_table;
+    int d = decide(&w->mind, w->test_cells, &by_table), points = d < 0 ? -1 : play_move(w->test_cells, d, w->test_cells);
+    if (points >= 0) {
+        w->test_score += points;
+        w->test_moves++;
+        new_test_tile(w->test_cells, &w->test_seed);
+        return true;
+    }
+    results[w->test] = (result_t){w->test_score, largest(w->test_cells), w->test_moves};
+    w->test = -1;
+    atomic_fetch_add(&tests_done, 1);
+    return true;
+}
+
 static void *work(void *arg)
 {
     worker_t *w = arg;
@@ -213,14 +219,19 @@ static void *work(void *arg)
     w->rewards = malloc(LONGEST * sizeof *w->rewards);
     u64 *late_boards = malloc(STAGE_MOVES * sizeof *late_boards);
     w->test = -1;
+    w->mind = new_mind();
     new_game(w);
     for (;;) {
         pthread_barrier_wait(&gate);
         bool more = true;
+        if (job == LOOK_TEST && w->test < 0) /* what it remembers about positions is from another network */
+            forget_positions(&w->mind);
         while (more && atomic_load_explicit(&go, memory_order_relaxed))
             for (int i = 0; i < 100 && more; i++)
-                if (testing)
+                if (job == PLAIN_TEST)
                     more = play_test(w);
+                else if (job == LOOK_TEST)
+                    more = play_look_test(w);
                 else {
                     practise(w);
                     for (w->owed += late_part / (1 - late_part); w->owed > 0;) {
@@ -290,11 +301,15 @@ static void add_test(text_t *t, const test_t *x)
 }
 static void add_tests(text_t *t)
 {
+    bool some = false;
     add(t, "[");
     for (int i = 0; i < tests_made; i++) {
-        if (i)
+        if (tests[i].best & LOOKED)
+            continue;
+        if (some)
             add(t, ",");
         add_test(t, &tests[i]);
+        some = true;
     }
     add(t, "]");
 }
@@ -305,10 +320,17 @@ static const test_t *best_test(void)
             return &tests[i];
     return NULL;
 }
+static const test_t *look_test(void) /* the last one */
+{
+    for (int i = tests_made - 1; i >= 0; i--)
+        if (tests[i].best & LOOKED)
+            return &tests[i];
+    return NULL;
+}
 
 static double progress(void)
 {
-    double p = testing ? (double)atomic_load(&tests_done) / ntest : done_in_round / round_moves;
+    double p = job != PRACTICE ? (double)atomic_load(&tests_done) / games_to_test : done_in_round / round_moves;
     return p < 1 ? p : 1;
 }
 
@@ -328,7 +350,12 @@ static void write_status(void)
         add(&t, "\"start\":");
         add_test(&t, &tests[0]);
         add(&t, ",\"last\":");
-        add_test(&t, &tests[tests_made - 1]);
+        add_test(&t, last_plain());
+        add(&t, ",");
+    }
+    if (look_test()) {
+        add(&t, "\"look\":");
+        add_test(&t, look_test());
         add(&t, ",");
     }
     if (best) {
@@ -356,9 +383,10 @@ static void save(void)
     write_status();
     double start = seconds();
     u64 size = 0;
-    bool better = beats_kept();
+    /* a network that has practised since the test that looks ahead isn't the one that was tested */
+    const bool better = nlook ? tests_made && tests[tests_made - 1].best & LOOKED && tests[tests_made - 1].moves == moves && worth_keeping() : beats_kept();
     if (better)
-        tests[tests_made - 1].best |= KEPT;
+        last_plain()->best |= KEPT;
     bool ok = write_net(latest_file, &size);
     if (ok && better) {
         char tmp[4200];
@@ -368,7 +396,7 @@ static void save(void)
     }
     int error = errno;
     if (!ok && better)
-        tests[tests_made - 1].best &= ~KEPT;
+        last_plain()->best &= ~KEPT;
     if (ok) {
         static text_t t; /* for the window while the trainer isn't running */
         t.n = 0;
@@ -425,14 +453,15 @@ static void count(void) /* what the threads have done since the last look */
 
 /* Keep the threads at it until the round or the test is done, meanwhile reporting and doing what is asked.
  * Afterwards they stand still. */
-static void keep_at(const char *name, bool test)
+static void keep_at(const char *name, int what)
 {
-    testing = test;
+    const bool test = what != PRACTICE;
+    job = what;
     mode = name;
     double looked = 0, mark = seconds();
     int64_t mark_moves = moves;
     bool working = false;
-#define OVER() (test ? atomic_load(&tests_done) >= ntest : done_in_round >= round_moves)
+#define OVER() (test ? atomic_load(&tests_done) >= games_to_test : done_in_round >= round_moves)
 #define HALT()                          \
     do {                                \
         if (working) {                  \
@@ -501,42 +530,61 @@ static void keep_at(const char *name, bool test)
 #undef HALT
 }
 
-/* play the test games; false if the program is stopping */
-static int64_t moves_at_test; /* the last one */
-static bool run_test(const char *name)
+/* play n test games of one kind; false if the program is stopping */
+static bool play_tests(const char *name, int what, int n, test_t *t)
 {
-    for (int i = 0; i < nlate; i++) /* before the test, so that it tests what is saved */
-        set_scales(&late[i]);
-    if (!atomic_load(&tests_done))
-        atomic_store(&next_test, 0);
-    keep_at(name, true);
+    games_to_test = n;
+    atomic_store(&tests_done, 0);
+    atomic_store(&next_test, 0);
+    keep_at(name, what);
     if (stopping)
         return false;
-    test_t t = {.at = now_ms(), .moves = moves, .alpha = alpha, .round = tests_made ? round_now : 0};
+    *t = (test_t){.at = now_ms(), .moves = moves, .alpha = alpha, .round = tests_made ? round_now : 0};
     double squares = 0;
-    for (int i = 0; i < ntest; i++) {
-        t.avg += (double)results[i].score / ntest;
+    for (int i = 0; i < n; i++) {
+        t->avg += (double)results[i].score / n;
         if (i < SITE_GAMES)
-            t.site += (double)results[i].score / (ntest < SITE_GAMES ? ntest : SITE_GAMES);
+            t->site += (double)results[i].score / (n < SITE_GAMES ? n : SITE_GAMES);
         for (int k = 0; k < TILES; k++)
-            t.reach[k] += (results[i].tile >= FIRST_TILE + k) / (double)ntest;
+            t->reach[k] += (results[i].tile >= FIRST_TILE + k) / (double)n;
     }
-    for (int i = 0; i < ntest; i++)
-        squares += (results[i].score - t.avg) * (results[i].score - t.avg);
-    t.err = ntest > 1 ? sqrt(squares / (ntest - 1) / ntest) : 0;
-    atomic_store(&tests_done, 0);
-    testing = false;
-
-    const test_t *best = best_test();
-    double top = best ? best->avg : 0;
-    t.best = !best || t.avg > top;
+    for (int i = 0; i < n; i++)
+        squares += (results[i].score - t->avg) * (results[i].score - t->avg);
+    t->err = n > 1 ? sqrt(squares / (n - 1) / n) : 0;
+    job = PRACTICE;
+    return true;
+}
+static void remember_test(test_t t)
+{
     if (tests_made == KEEP_TESTS) /* forget the second: the window compares with the first */
         memmove(&tests[1], &tests[2], (--tests_made - 1) * sizeof *tests);
     tests[tests_made++] = t;
+}
+static const char *tiles_of(const test_t *t) /* from 8192 up */
+{
+    static char tiles[200];
+    *tiles = 0;
+    for (int k = 3; k < TILES && t->reach[k] > 0; k++)
+        snprintf(tiles + strlen(tiles), sizeof tiles - strlen(tiles), ", %d in %.1f%% of games", 1 << (FIRST_TILE + k), t->reach[k] * 100);
+    return tiles;
+}
+
+/* the test after a round; false if the program is stopping */
+static int64_t moves_at_test; /* the last one */
+static bool run_test(const char *name)
+{
+    test_t t;
+    for (int i = 0; i < nlate; i++) /* before the test, so that it tests what is saved */
+        set_scales(&late[i]);
+    if (!play_tests(name, PLAIN_TEST, ntest, &t))
+        return false;
+    const test_t *best = best_test();
+    double top = best ? best->avg : 0;
+    t.best = !best || t.avg > top;
+    remember_test(t);
     write_history();
-    char tiles[200] = "", against[60] = "the new best";
-    for (int k = 3; k < TILES && t.reach[k] > 0; k++) /* from 8192 up */
-        snprintf(tiles + strlen(tiles), sizeof tiles - strlen(tiles), ", %d in %.1f%% of games", 1 << (FIRST_TILE + k), t.reach[k] * 100);
+    const char *tiles = tiles_of(&t);
+    char against[60] = "the new best";
     if (!t.best)
         snprintf(against, sizeof against, "best is still %s", points(top));
     if (!t.round)
@@ -552,6 +600,19 @@ static bool run_test(const char *name)
             say("%s", text);
     }
     moves_at_test = moves;
+    return true;
+}
+
+/* the test before a save, looking ahead */
+static bool run_look_test(void)
+{
+    test_t t;
+    const double start = seconds();
+    if (!play_tests("testing with lookahead", LOOK_TEST, nlook, &t))
+        return false;
+    t.best = LOOKED;
+    remember_test(t);
+    say("looking one tile ahead: %s +- %s in %d games%s (%.0f s)", points(t.avg), points(t.err), nlook, tiles_of(&t), seconds() - start);
     return true;
 }
 
@@ -594,6 +655,7 @@ int main(int argc, char **argv)
         else if (!strcmp(k, "--save-hours")) save_hours = atof(v);
         else if (!strcmp(k, "--round")) round_moves = atof(v) * 1e6;
         else if (!strcmp(k, "--test-games")) ntest = atoi(v);
+        else if (!strcmp(k, "--look-games")) nlook = atoi(v);
         else if (!strcmp(k, "--alpha")) alpha = full_alpha = atof(v);
         else if (!strcmp(k, "--settle")) settles = atoi(v);
         else if (!strcmp(k, "--late")) late_part = atof(v);
@@ -608,7 +670,7 @@ int main(int argc, char **argv)
             return 2;
         }
     }
-    if (!dir || !status_file || threads < 1 || threads > 16 || ntest < 1 || late_part < 0 || late_part >= 1) {
+    if (!dir || !status_file || threads < 1 || threads > 16 || ntest < 1 || nlook < 0 || late_part < 0 || late_part >= 1) {
         fprintf(stderr, "usage: train --dir DIR --status FILE (more at the top of train.c)\n");
         return 2;
     }
@@ -633,7 +695,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < ngoals && late_part > 0; i++)
         build_road(goals[i], true);
     tests = calloc(KEEP_TESTS + 1, sizeof *tests);
-    results = calloc(ntest, sizeof *results);
+    results = calloc(ntest > nlook ? ntest : nlook, sizeof *results);
     workers = calloc(threads, sizeof *workers);
     double t = seconds();
     int found = read_net(latest_file, true);
@@ -649,6 +711,11 @@ int main(int argc, char **argv)
         say("carrying on from round %d after %s moves (loaded in %.0f s)", round_now, points(moves), seconds() - t);
     else
         say("starting with a network that knows nothing");
+    /* Practice used to see large tiles as they are. Now that it halves them, as play does, every board is worth something else. */
+    if (found && drop_unused()) {
+        loosen(0.1f);
+        say("this network is from before practice halved large tiles: it has to learn again what boards are worth");
+    }
     write_history();
     for (int goal = 0; goal <= 16 && late_part > 0; goal++)
         if (roads[goal])
@@ -690,7 +757,8 @@ int main(int argc, char **argv)
         }
         if (run_test("testing the start")) {
             round_now++;
-            save();
+            if (!nlook || run_look_test())
+                save();
         }
     }
     double round = 0; /* how long the last one took, in hours: 0 if that isn't known */
@@ -698,15 +766,18 @@ int main(int argc, char **argv)
         const bool whole = done_in_round == 0; /* and not begun before a restart */
         const double start = seconds();
         alpha = strength(round);
-        keep_at("training", false);
+        keep_at("training", PRACTICE);
         if (stopping || !run_test("testing"))
             break;
         done_in_round = 0;
         round_now++;
         round = whole ? (seconds() - start) / 3600 : 0;
         /* the next chance is a round away: save now if that would be too late */
-        if (changed && (now_ms() - last_save) / 3600e3 + round * 1.1 > save_hours)
+        if (changed && (now_ms() - last_save) / 3600e3 + round * 1.1 > save_hours) {
+            if (nlook && !run_look_test())
+                break;
             save();
+        }
     }
     if (changed)
         save();

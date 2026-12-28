@@ -6,10 +6,11 @@
  *                  . . . .                     . . . .                      . . . .
  *                  . . . .                     . . . .                      . . . .
  *
- * With six or seven in place, a board is worth the chance of making tile T in the free cells. With five in place it is
- * the chance of making T twice: once in F's cell, and then again. A move may shift a tile that is in place if the next
- * one puts it back: often the only way out, and with it 128 comes off in 92% of games instead of 60%. Seven in place is
- * the last step to a 131072: 65536 32768 16384 8192 4096 2048 1024, and another 1024 to make in nine cells.
+ * With six or seven in place, the last of them, F or G, is the smallest, a T. A board is worth the chance of joining
+ * another T with it. That counts once the new one is beside it, to its right or below: the next move joins them. A T made
+ * anywhere else counts for the chance that it gets there with one more tile on the board. With five in place it is the
+ * chance of making T twice: once in F's cell, and then again. A move may shift a tile that is in place if the next one
+ * puts it back: often the only way out. Seven in place is the last step to a 131072: 65536 32768 16384 8192 4096 2048 1024, and another 1024 to make in nine cells.
  *
  * Every board that can come up from an empty start is worked out once and kept. A new tile only ever adds to the sum of
  * the tiles, so no board can come back and a plain depth-first walk is enough.
@@ -193,24 +194,52 @@ static inline float chance(u64 b, int T, int shape, u64 *rng)
     return c ? decode(c) : atomic_load_explicit(&complete, memory_order_relaxed) ? 0 : work_out(b, k, T, shape, rng);
 }
 
-/* and once T has just been made: with six or seven in place that was all, with five it must be in F's cell, and one more
- * to go */
+/* Is there a T beside the last cell in place? */
+static inline bool beside(u64 b, int T, int shape)
+{
+    const int last = IN_PLACE(shape) - 1;
+    return at_least(b, T) & (8ULL << 4 * (last + 1) | 8ULL << 4 * (last + 4));
+}
+/* and if it was made somewhere else: the chance that it gets there with one more tile on the board */
+static float finish(u64 b, int T, int shape)
+{
+    const u64 mask = FIXED[shape];
+    float sum = 0;
+    int n = 0;
+    if (beside(b, T, shape))
+        return 1;
+    for (u64 e = empty_cells(b); e; e &= e - 1, n++)
+        for (int tile = 1; tile <= 2; tile++) {
+            u64 after[4];
+            int reward[4];
+            bool can = false;
+            all_moves(b | (e & -e) * tile, after, reward);
+            for (int d = 0; d < 4; d++)
+                can |= reward[d] >= 0 && !((after[d] ^ b) & mask) && beside(after[d], T, shape);
+            sum += can ? tile == 1 ? 0.9f : 0.1f : 0;
+        }
+    return n ? sum / n : 0;
+}
+/* and once T has just been made: with five in place it must be in F's cell, and one more to go */
 static inline float made(u64 b, int T, int shape, u64 *rng)
 {
     if (shape != FIVE)
-        return 1;
+        return finish(b, T, shape);
     return (at_least(b, T) & ~FIXED[FIVE]) == 8ULL << 20 ? chance(b, T, SIX, rng) : 0;
 }
 
-/* Are all large tiles in place after a move, as they were or as in a mirror? A row that slides across often ends up that
- * way. *b becomes the board as the tables have it. */
+/* Are all large tiles in place after a move, as they were or, with five of them, as in a mirror? The fifth often ends up
+ * that way when its row slides across. With more of them the smallest would no longer be the last one. *b becomes the
+ * board as the tables have it. */
 static inline bool at_home(u64 *b, int shape)
 {
     const u64 all = FIXED[shape] & 0x8888888888888888ULL;
     if ((*b & FIXED[shape]) == STAND_IN[shape])
         return true;
+    if (shape != FIVE)
+        return false;
     u64 m = mirror(*b);
-    if ((at_least(m, shape == FIVE ? 11 : 10) & all) != all)
+    if ((at_least(m, 11) & all) != all)
         return false;
     *b = (m & ~FIXED[shape]) | STAND_IN[shape];
     return true;
@@ -400,7 +429,7 @@ static void what_tables(u32 *head)
     u32 n = 0;
     memset(head, 0, 4096);
     head[n++] = 0x4C424154; /* "TABL" */
-    head[n++] = 2;          /* what a chance means: change it with the way they are made */
+    head[n++] = 3;          /* what a chance means: change it with the way they are made */
     head[n++] = nbuckets, head[n++] = nbuckets >> 32, head[n++] = trips;
     for (int shape = 0; shape < SHAPES; shape++)
         head[n++] = lowest[shape], head[n++] = highest[shape], head[n++] = tidy_from[shape];

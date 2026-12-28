@@ -6,8 +6,8 @@
  * stage starts to learn first, and each one some moves after the one behind it.
  *
  * Practice games start on boards of real games. Once a whole game of train.c makes the tile that a road starts with, for
- * example the 16384 on the road to a 32768, that board is played on as the whole network plays, halving large tiles, until it is on the road.
- * Whole games don't halve them, and get to other boards than those that the network meets when it counts. The practice
+ * example the 16384 on the road to a 32768, that board is played on as the whole network plays, until it is on the road.
+ * Whole games go on without the roads, and get to other boards than those that the network meets when it counts. The practice
  * games that make the tile at the end of a road go on in the same way to the next road. On the way a shorter road can
  * help (road_of in chain.h), and then it practises from those boards too.
  *
@@ -138,27 +138,12 @@ static void feed_whole_game(late_t *L, u64 real, int *length, u64 *rng)
 
 /* ---- playing with the whole network, without looking ahead ---- */
 
-/* The move of the part for every board. It gets to see the large tiles halved. */
+/* the move of the part for every board */
 static int general_move(u64 board, const u64 after[4], const int reward[4])
 {
-    u64 small[4];
-    int points[4], best = -1, fresh;
-    u32 ix[4][LOOKUPS];
-    float top = 0;
-    all_moves(halved_fast(board), small, points);
-    for (int d = 0; d < 4; d++)
-        if (reward[d] >= 0) {
-            look_up(halved_fast(after[d]), ix[d]);
-            fetch(ix[d]);
-        }
-    for (int d = 0; d < 4; d++) {
-        if (reward[d] < 0)
-            continue;
-        float v = points[d] + value(ix[d], &fresh);
-        if (best < 0 || v > top)
-            top = v, best = d;
-    }
-    return best;
+    u64 seen;
+    int points;
+    return network_move(board, after, reward, &seen, &points);
 }
 /* the move of whichever part knows the board best, as in bot.c */
 static int whole_move(u64 board, u64 after[4], int reward[4])

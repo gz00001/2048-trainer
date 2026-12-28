@@ -168,8 +168,8 @@ export class Player {
 
   /**
    * The best move by the tables, or -1: to a board with the six largest tiles in place in one of its turns, all
-   * different, and the smallest where another can get to it. Or away from one, if the next move can put them back. Its
-   * chance has to be at least `least`.
+   * different, and the smallest in the sixth cell. Or away from one, if the next move can put them back. Its chance has
+   * to be at least `least`.
    */
   private tableMove(b: Uint8Array, wall: number, least: number): number {
     const count = new Uint8Array(18);
@@ -214,11 +214,8 @@ function packed(b: Uint8Array, turn: number, from: number): number {
   return x;
 }
 function inPlace(b: Uint8Array, turn: number, smallest: number, big: number): boolean {
-  let seen = 0, reached = false;
-  for (let i = 0; i < 6; i++) {
-    const tile = b[turned(i, turn)]!;
-    seen |= 1 << tile;
-    reached ||= tile === smallest && i >= 2; // the cells before are walled in by the others
-  }
-  return reached && seen === big;
+  if (b[turned(5, turn)] !== smallest) return false;
+  let seen = 0;
+  for (let i = 0; i < 6; i++) seen |= 1 << b[turned(i, turn)]!;
+  return seen === big;
 }
