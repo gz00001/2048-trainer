@@ -21,6 +21,8 @@ export type Part = {
   bytes: number;
   /** the tile that a road leads to: 15 is a 32768 */
   goal?: number;
+  /** and how long the chain has to be before that road plays */
+  from?: number;
 };
 /** the weights are whole numbers of this */
 export const STEP = 8;

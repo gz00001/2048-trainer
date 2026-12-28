@@ -200,8 +200,8 @@ static const cell_t *with_frozen(const cell_t *all, size_t at, size_t n, cell_t 
 static void put_weights(file_t *f, const cell_t *all, size_t count, const road_t *R)
 {
     const int size = R ? 2 : 4;
-    size_t next = R ? R->sets[FIRST].at : count; /* where the next stage starts */
-    int length = FIRST - 1, rest = 0;
+    size_t next = R ? 0 : count; /* where the next stage starts */
+    int rest = 0;
     static cell_t room[BLOCK];
     for (size_t at = 0; at < count && !f->failed; at += BLOCK) {
         u64 which[BLOCK / 64] = {0}, any = 0;
@@ -210,8 +210,9 @@ static void put_weights(file_t *f, const cell_t *all, size_t count, const road_t
         for (size_t i = 0; i < n; i++) {
             const cell_t *c = &now[i];
             if (at + i == next) {
-                rest = in_steps(R->rest[++length]);
-                next = length < longest(R) ? R->sets[length + 1].at : count;
+                const int w = stage_of(R, next);
+                rest = in_steps(R->rest[w]);
+                next += stage_cells(R, w);
             }
             if (R ? c->r != 0 || in_steps(c->w) != rest : c->a != 0)
                 which[i / 64] |= 1ull << i % 64, any = 1;
@@ -279,7 +280,7 @@ static bool get_weights(file_t *f, cell_t *to, int16_t *weights, size_t count, b
 }
 static void put_road(file_t *f, const road_t *R)
 {
-    road_header_t h = {.goal = R->goal, .first = FIRST, .from = R->from, .ncells = R->ncells, .apart = R->apart};
+    road_header_t h = {.goal = R->goal, .first = R->first, .from = R->from, .ncells = R->ncells, .apart = R->apart};
     memcpy(h.scale, R->scale, sizeof h.scale);
     memcpy(h.rest, R->rest, sizeof h.rest);
     put(f, &h, sizeof h);
@@ -288,17 +289,18 @@ static void put_road(file_t *f, const road_t *R)
 static bool get_road(file_t *f, bool to_learn)
 {
     road_header_t h;
-    if (!get(f, &h, sizeof h) || h.goal <= SMALLEST + FIRST || h.goal > 16 || h.first != FIRST)
+    if (!get(f, &h, sizeof h) || h.goal <= SMALLEST + EARLY || h.goal > 16 || h.first < 1 || h.first > EARLY)
         return false;
-    road_t *R = roads[h.goal] ? roads[h.goal] : build_road(h.goal, to_learn);
-    if (h.ncells != R->ncells || h.from < FIRST || h.from > longest(R))
+    road_t *R = roads[h.goal] ? roads[h.goal] : build_road(h.goal, h.first, to_learn);
+    /* a road that is longer now has more weights, after those in the file */
+    if (h.first < R->first || h.ncells != (h.first > R->first ? R->sets[h.first - 1].at : R->ncells) || h.from < h.first || h.from > longest(R))
         return false;
     R->from = h.from, R->apart = h.apart;
     memcpy(R->scale, h.scale, sizeof h.scale);
     memcpy(R->rest, h.rest, sizeof h.rest);
     for (int w = h.from; w <= longest(R); w++) {
         const chain_set_t *S = &R->sets[w];
-        const size_t end = S->small + (size_t)S->small_tab * SMALL;
+        const size_t end = S->at + stage_cells(R, w);
         for (size_t i = S->at; i < end && R->rest[w] != 0; i++)
             if (R->cells)
                 R->cells[i].w = R->rest[w];

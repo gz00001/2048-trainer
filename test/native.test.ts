@@ -50,12 +50,12 @@ test("the last part of the network starts by itself, learns and is in the same f
   // the roads to a 1024 and a 2048 instead of a 32768 and a 65536: those take seconds, not days
   const dir = join(work, "roads"), run = join(work, "roads-run"), copy = join(work, "roads.net");
   mkdirSync(run);
-  const start = () => {
-    const p = spawn(build("train"), ["--dir", dir, "--status", join(run, "status.json"), "--roads", "10,11", "--threads", "2", "--round", "1", "--test-games", "200", "--head-start", "0.2", "--tables", "0", "--look-games", "0", "--save-hours", "0", "--max-temp", "200"]);
+  const start = (roads = "10,11") => {
+    const p = spawn(build("train"), ["--dir", dir, "--status", join(run, "status.json"), "--roads", roads, "--threads", "2", "--round", "1", "--test-games", "200", "--head-start", "0.2", "--tables", "0", "--look-games", "0", "--save-hours", "0", "--max-temp", "200"]);
     let said = "";
     p.stdout.on("data", (d) => (said += d));
     const ended = new Promise<number | null>((done) => p.on("exit", done));
-    return { said: () => said, stop: () => (p.kill("SIGTERM"), ended) };
+    return { said: () => said, ended, stop: () => (p.kill("SIGTERM"), ended) };
   };
   const chances = (said: string, goal: number) => [...said.matchAll(new RegExp(`the road to a ${goal}: ([\\d.]+)% get there`, "g"))].map((m) => Number(m[1]));
   let t = start();
@@ -76,6 +76,24 @@ test("the last part of the network starts by itself, learns and is in the same f
   assert.doesNotMatch(t.said(), /starts to learn/);
   assert.ok(chances(t.said(), 1024)[0]! > 50 && chances(t.said(), 2048)[0]! > 40, "it knows what it had learned");
   assert.equal(await t.stop(), 0);
+  // the road to a 2048 gets longer: from its first tile, the 1024. Its new lengths start one after the other, and the rest stays
+  t = start("10,11:1");
+  await until("the new lengths", () => /road to a 2048 starts to learn with 1 tile/.test(t.said()), 60_000);
+  assert.deepEqual([...t.said().matchAll(/road to a (\d+) starts to learn with (\d)/g)].map((m) => `${m[1]}:${m[2]}`), ["2048:3", "2048:2", "2048:1"]);
+  // new lengths still play badly, but the player gets as far with them as the trainer
+  await until("a saved round with all of them", () => {
+    if (!/the road to a 2048: [\d.]+% get there, from one tile to the next( \d+%){5}[^\n]*\n(saved everything[^\n]*\n)$/.test(t.said())) return false;
+    tested = JSON.parse(readFileSync(join(run, "history.json"), "utf8")).at(-1).avg;
+    copyFileSync(join(dir, "latest.net"), copy);
+    return true;
+  }, 60_000);
+  assert.equal(await t.stop(), 0);
+  assert.ok(Math.abs(plays(copy, 200) / tested - 1) < 0.1, `it plays the longer road like the trainer: ${plays(copy, 200)}, not ${tested}`);
+  t = start("10,11:1");
+  await until("the first round after a restart", () => chances(t.said(), 2048).length > 0);
+  assert.doesNotMatch(t.said(), /starts to learn/);
+  assert.equal(await t.stop(), 0);
+  for (const wrong of ["10,11:5", "10,11:0", "10:", "10,", "9", "17", "10,11,12,13"]) assert.equal(await start(wrong).ended, 2, wrong);
 });
 
 test("the trainer trains, reports, pauses, saves and carries on", opts, async () => {
@@ -214,22 +232,28 @@ test("from a given round on the trainer learns more gently, also after a restart
   const dir = join(work, "steps"), run = join(work, "steps-run");
   mkdirSync(run);
   const history = () => JSON.parse(readFileSync(join(run, "history.json"), "utf8")) as { gen: number; alpha: number }[];
-  const start = (steps: string) => {
-    const p = spawn(build("train"), ["--dir", dir, "--status", join(run, "status.json"), "--threads", "2", "--round", "0.3", "--test-games", "20", "--look-games", "0", "--max-temp", "200", "--tables", "0", "--steps", steps]);
+  const start = (steps: string, early = "2:0.5") => {
+    const p = spawn(build("train"), ["--dir", dir, "--status", join(run, "status.json"), "--threads", "2", "--round", "0.3", "--test-games", "20", "--look-games", "0", "--max-temp", "200", "--tables", "0", "--steps", steps, "--early-steps", early]);
     const ended = new Promise<number | null>((done) => p.on("exit", done));
     return { ended, stop: () => (p.kill("SIGTERM"), ended) };
   };
   const strengths = () => history().slice(1).map((t) => t.alpha);
+  // the early lengths of a road have a strength of their own, only in the status
+  const early = () => JSON.parse(readFileSync(join(run, "status.json"), "utf8")).earlyAlpha as number;
   let t = start("3:0.1,5:0.03");
   await until("five rounds", () => existsSync(join(run, "history.json")) && history().length >= 6);
   assert.equal(await t.stop(), 0);
   assert.deepEqual(strengths().slice(0, 5), [1, 1, 0.1, 0.1, 0.03]);
+  assert.equal(early(), 0.5);
   const before = history().length;
   t = start("3:0.1,5:0.03");
   await until("another round", () => history().length > before);
   assert.equal(await t.stop(), 0);
   assert.equal(strengths().at(-1), 0.03);
-  for (const wrong of ["3", "3:0", "5:0.1,3:0.03", "3:0.1,", "3:2"]) assert.equal(await start(wrong).ended, 2, wrong);
+  for (const wrong of ["3", "3:0", "5:0.1,3:0.03", "3:0.1,", "3:2"]) {
+    assert.equal(await start(wrong).ended, 2, wrong);
+    assert.equal(await start("3:0.1", wrong).ended, 2, `early ${wrong}`);
+  }
 });
 
 test("the trainer waits while the processor is too hot", opts, async () => {

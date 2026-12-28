@@ -40,6 +40,10 @@ typedef struct {
 static late_t late[MAX_ROADS];
 static int nlate;
 static double head_start = 5; /* how many million moves a stage makes before the one in front of it starts */
+/* The early lengths of the chain came later than the others and take the longest games, so they get this many times the
+ * practice, and learn at a strength of their own. */
+#define EARLY_SHARE 4
+static float early_alpha = 1;
 
 static double late_clock(void)
 {
@@ -55,10 +59,10 @@ static void add_late(road_t *R)
     L->net = R;
     for (int w = 0; w <= longest(R); w++) {
         L->pool[w] = calloc(POOL, sizeof(u64));
-        if (w >= FIRST)
-            L->share[w] = sqrtf(R->sets[w].tab / (float)R->sets[longest(R)].tab);
+        if (w >= R->first)
+            L->share[w] = sqrtf(R->sets[w].tab / (float)R->sets[longest(R)].tab) * (w < EARLY ? EARLY_SHARE : 1);
     }
-    L->share[0] = L->share[FIRST] / 4; /* that is no practice, it only brings boards */
+    L->share[0] = L->share[EARLY] / 4; /* that is no practice, it only brings boards */
 }
 static void add_to_pool(late_t *L, int w, u64 b, u64 *rng)
 {
@@ -92,11 +96,11 @@ static bool feed(late_t *L, u64 real, int *length, u64 *rng)
     u64 b, as_start = 0;
     bool pair;
     *length = on_road(R, real, &b, &pair);
-    if (pair || *length < FIRST || *length <= before)
+    if (pair || *length < R->first || *length <= before)
         return false;
     /* a game with a much smaller tile hasn't had the time to put its chain in order, and one with a larger tile is past
      * this road */
-    if (top != start && (R->from == FIRST || top < start - 4 || top > start))
+    if (top != start && (R->from == R->first || top < start - 4 || top > start))
         return false;
     for (int k = 0; k < 16; k++) {
         const int tile = real >> 4 * k & 15;
@@ -301,7 +305,7 @@ static int practise_late(u64 *boards, float alpha, float lambda, u64 *rng)
     else {
         const float scale = pick.L->net->scale[pick.w], end = play_stage(pick.L, pick.w, false, boards, &n, rng);
         /* as a part of the scale the stage behind it has, or of 1 for a table's chance */
-        learn_road(pick.L->net, boards, pick.w, n, end < scale ? end / scale : 1, alpha, lambda, rng);
+        learn_road(pick.L->net, boards, pick.w, n, end < scale ? end / scale : 1, pick.w < EARLY ? early_alpha : alpha, lambda, rng);
     }
     atomic_fetch_add_explicit(&pick.L->spent[pick.w], n + 1, memory_order_relaxed);
     return n + 1;
@@ -439,7 +443,7 @@ static late_t *ready_to_start(void)
 {
     for (late_t *L = late; L < late + nlate; L++) {
         const int from = L->net->from, last = longest(L->net);
-        if (from > last ? L->exact >= ENOUGH && L->pooled[last] >= ENOUGH / 5 : from > FIRST && L->spent[from] >= head_start * 1e6 && L->pooled[from - 1] >= ENOUGH / 5)
+        if (from > last ? L->exact >= ENOUGH && L->pooled[last] >= ENOUGH / 5 : from > L->net->first && L->spent[from] >= head_start * 1e6 && L->pooled[from - 1] >= ENOUGH / 5)
             return L;
     }
     return NULL;
@@ -488,7 +492,7 @@ static void start_stage(late_t *L, int threads, char *report, size_t room)
     }
     free(samples);
     const long g = L->started[w];
-    snprintf(report, room, "the road to a %d starts to learn with %d tiles in place: so far %.1f%% of games get further from there (%.0f s)", 1 << R->goal, w, 100.0 * L->further[w] / (g ? g : 1), late_clock() - t0);
+    snprintf(report, room, "the road to a %d starts to learn with %d tile%s in place: so far %.1f%% of games get further from there (%.0f s)", 1 << R->goal, w, w == 1 ? "" : "s", 100.0 * L->further[w] / (g ? g : 1), late_clock() - t0);
     L->started[w] = L->further[w] = L->worth[w] = L->spent[w] = 0;
 }
 
@@ -502,8 +506,8 @@ static void report_late(late_t *L, char *text, size_t room)
     *text = 0;
     if (R->from <= longest(R)) {
         ADD("  the road to a %d:", 1 << R->goal);
-        if (R->from == FIRST && L->started[FIRST])
-            ADD(" %.1f%% get there,", L->worth[FIRST] / 1e7 / L->started[FIRST]);
+        if (R->from == R->first && L->started[R->first])
+            ADD(" %.1f%% get there,", L->worth[R->first] / 1e7 / L->started[R->first]);
         ADD(" from one tile to the next");
         for (int w = R->from; w <= longest(R); w++)
             ADD(" %.0f%%", 100.0 * L->further[w] / (L->started[w] ? L->started[w] : 1));

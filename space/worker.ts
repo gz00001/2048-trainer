@@ -7,7 +7,7 @@
 import { Table } from "./endgame.ts";
 import type { Part } from "./network.ts";
 import { Player, largest } from "./player.ts";
-import { FIRST, Road, roadOf } from "./road.ts";
+import { Road, roadOf } from "./road.ts";
 
 /** What the page sends: the board as 16 digits, 0 for empty, 1 for a 2, g for a 65536. Or a table. */
 type Question = { board: string } | { T: number; places: Uint32Array };
@@ -30,13 +30,13 @@ const zipped: Blob[] = []; // roads that have been downloaded
 const loadable = (p: number): boolean => p >= 0 && !(Date.now() - failed[p]! < 60_000);
 const missing = (p: number): boolean => loadable(p) && !player.roads[PARTS[p]!.goal!];
 const roadTo = (goal: number): number => PARTS.findIndex((part) => part.goal === goal);
-const starts: number[] = [], seen = new Uint8Array(16); // how long the chain has to be on each road, by its goal
+const seen = new Uint8Array(16);
 
 /** The part that is still missing for a board, or for those that the next two moves can lead to. -1 if there is none. */
 function needed(board: Uint8Array): number {
   const top = largest(board), sets = player.network.sets;
   if (sets < (top < 10 ? 1 : top < 11 ? 2 : SETS)) return sets;
-  const there = (goal: number) => (player.roads[goal] || loadable(roadTo(goal)) ? (starts[goal] ?? FIRST) : undefined);
+  const there = (goal: number) => (player.roads[goal] || loadable(roadTo(goal)) ? PARTS[roadTo(goal)]!.from : undefined);
   const road = roadTo(roadOf(board, there, seen));
   return missing(road) ? road : -1;
 }
@@ -70,7 +70,7 @@ async function get(p: number, unpack: boolean): Promise<void> {
     for (const other in player.roads) if (goal > 15 || +other > 15) delete player.roads[other];
   }
   const data = await new Response(packed.stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
-  if (goal) starts[goal] = (player.roads[goal] = new Road(data)).from;
+  if (goal) player.roads[goal] = new Road(data);
   else player.network.add(data);
 }
 

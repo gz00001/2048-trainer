@@ -13,7 +13,7 @@ import { move as moveInCore } from "../src/core/board.ts";
 import { Table } from "../space/endgame.ts";
 import { type Part, turned } from "../space/network.ts";
 import { Player, largest, move } from "../space/player.ts";
-import { FIRST, Road, longest, roadOf, stageSize } from "../space/road.ts";
+import { EARLY, Road, inFile, longest, roadOf, stageSize } from "../space/road.ts";
 import { writePieces } from "../space/squeeze.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -133,7 +133,7 @@ function read(player: Player, folder: string) {
   });
 }
 
-type RoadInFile = { goal: number; from?: number; rest?: number; weights?: [number, number][] };
+type RoadInFile = { goal: number; first?: number; from?: number; rest?: number; weights?: [number, number][] };
 /** A file as in native/net.h, with a network that knows nothing but some weights of its roads, in 1/2048. `null`: one from before the roads. */
 function networkFile(name: string, roads: RoadInFile[] | null): string {
   const head = Buffer.alloc(76), parts = [head], end = Buffer.alloc(4, 0xff);
@@ -141,10 +141,10 @@ function networkFile(name: string, roads: RoadInFile[] | null): string {
   [0, 12, 13, 14, 15].forEach((from, i) => head.writeInt32LE(from, 12 + 4 * i));
   end.copy(head, 72);
   if (roads) parts.push(Buffer.from(Uint32Array.of(roads.length).buffer));
-  for (const { goal, from = FIRST, rest = 0, weights = [] } of roads ?? []) {
+  for (const { goal, first = EARLY, from = first, rest = 0, weights = [] } of roads ?? []) {
     const road = Buffer.alloc(116);
-    [goal, FIRST, from, 0].forEach((n, i) => road.writeInt32LE(n, 4 * i));
-    for (let w = FIRST; w <= longest(goal); w++) road.writeUInt32LE(road.readUInt32LE(12) + stageSize(goal, w), 12);
+    [goal, first, from, 0].forEach((n, i) => road.writeInt32LE(n, 4 * i));
+    for (let w = first; w <= longest(goal); w++) road.writeUInt32LE(road.readUInt32LE(12) + stageSize(goal, w), 12);
     for (let w = 0; w < 12; w++) {
       road.writeFloatLE(0.02, 16 + 4 * w); // the best chance that a board can have
       road.writeFloatLE(rest, 64 + 4 * w);
@@ -227,6 +227,29 @@ test("a road counts its weights as in the file, also those that nobody has learn
   assert.ok(late.roads[11]!.choose(starts, []) >= 0);
   near(late.roads[11]!.chance, chance(0));
 
+  // A road that starts with its first tile. In the file the first three lengths come last, the longest of them first.
+  assert.deepEqual([inFile(11, 4), inFile(11, 1), inFile(10, 2)], [[4, 5], [4, 5, 3, 2, 1], [4, 3, 2]]);
+  const size = (...lengths: number[]) => lengths.reduce((sum, w) => sum + stageSize(11, w), 0);
+  // the first weight of each length: six empty cells once more
+  const firsts = [4, 5, 3, 2, 1].map((w, i): [number, number] => [size(...[4, 5, 3, 2, 1].slice(0, i)), 20 + 80 * w]);
+  for (const from of [1, 2, 4]) {
+    const early = player({ goal: 11, first: 1, from, rest: 0.01, weights: firsts }), road = early.roads[11] as unknown as { worth(b: Uint8Array, length: number): number; from: number };
+    assert.equal(road.from, from);
+    // one, two, three, four and five large tiles, with the first of them as 15, 14 and 13, and any others as 15
+    for (const [w, tiles] of [[1, [15]], [2, [15, 14]], [3, [15, 14, 13]], [4, [15, 15, 14, 13]], [5, [15, 15, 15, 14, 13]]] as [number, number[]][]) {
+      if (w < from) continue;
+      const b = Uint8Array.from([...tiles, 1, ...Array(15 - tiles.length).fill(0)]);
+      const places = [0, 1, 2, 3, 4, 5, 6, 7].filter((turn) => [0, 1, 2, 3, 4, 5].every((k) => !b[turned(k, turn)])).length;
+      assert.ok(places > 0);
+      near(road.worth(b, w), chance(((104 - places) * 20 + places * (20 + 80 * w)) / 2048));
+    }
+    const one = Uint8Array.from([10, 3, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    assert.equal(early.roads[11]!.choose(one, []) >= 0, from === 1);
+    // network.json says it too, for the page before it has the road
+    const parts: Part[] = JSON.parse(readFileSync(join(work, `road-${JSON.stringify({ goal: 11, first: 1, from, rest: 0.01, weights: firsts }).replace(/\W+/g, "-")}`, "network.json"), "utf8"));
+    assert.equal(parts.at(-1)!.from, from);
+  }
+
   // a road also helps on the way to larger tiles. The same boards as in native/check.c, with roads to a 1024 and a 32768
   const seen = new Uint8Array(16), cells = (digits: string) => Uint8Array.from(digits, (digit) => parseInt(digit, 17));
   for (const [there, goal, as = there] of [
@@ -246,7 +269,7 @@ test("a road counts its weights as in the file, also those that nobody has learn
     ["gdcb010203000000", 15, "edcb010203000000"], // with a 65536
     ["0000000000000021", 0],
   ] as [string, number, string?][]) {
-    assert.equal(roadOf(cells(there), (to) => (to === 10 || to === 15 ? FIRST : undefined), seen), goal, there);
+    assert.equal(roadOf(cells(there), (to) => (to === 10 || to === 15 ? EARLY : undefined), seen), goal, there);
     if (goal) assert.deepEqual(seen, cells(as), there);
   }
 });
@@ -444,7 +467,7 @@ test("the small network makes the same moves as the program in C", { skip: nativ
   };
   // a network that has practised for a few seconds, with its weights rounded as pack.ts does. In C, one of
   // exactly 0 would be one that nobody has learned.
-  const trainer = spawn(compile("train"), ["--dir", join(work, "data"), "--status", join(work, "status.json"), "--roads", "10,11", "--head-start", "0.2", "--tables", "0", "--round", "3", "--test-games", "200", "--threads", "2", "--max-temp", "200"]);
+  const trainer = spawn(compile("train"), ["--dir", join(work, "data"), "--status", join(work, "status.json"), "--roads", "10,11:1", "--head-start", "0.2", "--tables", "0", "--round", "3", "--test-games", "200", "--threads", "2", "--max-temp", "200"]);
   const ended = new Promise((done) => trainer.on("exit", done));
   let said = "";
   trainer.stdout.on("data", (text) => (said += text));
@@ -471,13 +494,14 @@ test("the small network makes the same moves as the program in C", { skip: nativ
   assert.equal(file.readUInt32LE(at), 2);
   at += 4;
   for (const goal of [10, 11]) {
-    assert.deepEqual([0, 8].map((from) => file.readInt32LE(at + from)), [goal, FIRST]);
+    const first = goal === 11 ? 1 : EARLY, lengths = inFile(goal, first);
+    assert.deepEqual([0, 4, 8].map((from) => file.readInt32LE(at + from)), [goal, first, first]);
     // what an unlearned weight counts as, for each length of the chain, and where the weights of each start
     const rest = at + 64, starts = [0];
-    for (let w = FIRST; w <= longest(goal); w++) starts.push(starts.at(-1)! + stageSize(goal, w));
+    for (const w of lengths) starts.push(starts.at(-1)! + stageSize(goal, w));
     at += 116;
     const learned = eachWeight(4, (cell) => {
-      const steps = Math.round(file.readFloatLE(rest + 4 * (FIRST + starts.findLastIndex((start) => start <= cell))) * 2048);
+      const steps = Math.round(file.readFloatLE(rest + 4 * lengths[starts.findLastIndex((start) => start <= cell)]!) * 2048);
       file.writeInt16LE(steps + 8 * Math.round((file.readInt16LE(at) - steps) / 8), at);
     });
     assert.ok(learned > 10_000, `${learned} on the road to a ${2 ** goal}`);

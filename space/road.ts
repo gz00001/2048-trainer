@@ -15,8 +15,8 @@ import { LARGE, LARGE_CELLS, SMALL, SMALL_CELLS, turned, unpack } from "./networ
 
 /** the tile that the chain never goes below: the last few are played as they are */
 export const SMALLEST = 5;
-/** how long the chain is at least where a road begins */
-export const FIRST = 4;
+/** roads began with a chain of this length before some of them got the shorter ones too */
+export const EARLY = 4;
 /** the weights are whole numbers of this */
 export const FINE = 1 / 256;
 
@@ -29,6 +29,14 @@ const small = (goal: number, length: number): number => wanted(goal, length) + (
 const base = (goal: number, length: number): number => small(goal, length) + Math.min(length, 3);
 /** how many weights there are for one length of the chain */
 export const stageSize = (goal: number, length: number): number => base(goal, length) ** 6 * LARGE.length + base(goal, length) ** 4 * SMALL.length;
+
+/** The lengths of the chain in the order in which they are in the trainer's file, for a road that begins with `first` tiles: the early ones come last, the longest first. */
+export function inFile(goal: number, first: number): number[] {
+  const lengths: number[] = [];
+  for (let w = EARLY; w <= longest(goal); w++) lengths.push(w);
+  for (let w = EARLY - 1; w >= first; w--) lengths.push(w);
+  return lengths;
+}
 
 /**
  * How long a board's chain is on the road to this goal. 0 if one of its tiles is there twice: those two are about to

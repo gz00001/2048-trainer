@@ -19,6 +19,7 @@
  *               at full strength it keeps overshooting: --settle 0 leaves that out
  * --steps       ROUND:STRENGTH,... from this round on it learns with this part of --alpha, for good: 400:0.1,1800:0.03.
  *               Without it, going back to full strength after a save undoes what the gentle rounds had won
+ * --early-steps the same for the first three lengths of a road, if it has them: they came later, and have more to learn
  *
  * It plays practice games against itself and learns from each one: whole games, and for the last part of the network the
  * way to a 16384, a 32768 and a 65536 in pieces (late.h). After every round it plays the same whole games as a test, without
@@ -79,12 +80,15 @@ static int threads = 3, ntest = 2000, nlook = 400;
 static double max_temp = 70, save_hours = 2, round_moves = 250e6, late_part = 0.5, gigabytes = 0.75;
 static float full_alpha = 1, alpha = 1, lambda = 0.5;
 static bool settles = true;
-static struct {
-    int round;
-    float part;
-} steps[16];
-static int nsteps;
-static int goals[MAX_ROADS] = {14, 15, 16}, ngoals = 3;
+typedef struct {
+    struct {
+        int round;
+        float part;
+    } at[16];
+    int n;
+} steps_t;
+static steps_t steps, early_steps;
+static int goals[MAX_ROADS] = {14, 15, 16}, firsts[MAX_ROADS] = {EARLY, 1, EARLY}, ngoals = 3;
 
 static worker_t *workers;
 static int64_t started_at, last_save;
@@ -346,8 +350,8 @@ static void write_status(void)
         add(&t, "null");
     else
         add(&t, "%.1f", temp);
-    add(&t, ",\"maxTemp\":%g,\"gen\":%d,\"threads\":%d,\"progress\":%.5f,\"movesPerSec\":%.0f,\"moves\":%lld,\"games\":%lld,\"alpha\":%.6g,\"recentAvg\":%.0f,\"testGames\":%d,\"saveEvery\":%.0f,", max_temp, round_now, threads,
-        progress(), speed, (long long)moves, (long long)games, alpha, recent_avg, ntest, save_hours * 3600);
+    add(&t, ",\"maxTemp\":%g,\"gen\":%d,\"threads\":%d,\"progress\":%.5f,\"movesPerSec\":%.0f,\"moves\":%lld,\"games\":%lld,\"alpha\":%.6g,\"earlyAlpha\":%.6g,\"recentAvg\":%.0f,\"testGames\":%d,\"saveEvery\":%.0f,", max_temp, round_now, threads,
+        progress(), speed, (long long)moves, (long long)games, alpha, early_alpha, recent_avg, ntest, save_hours * 3600);
     add(&t, "\"lookGames\":%d,\"looking\":%s,", nlook, job == LOOK_TEST ? "true" : "false");
     const test_t *best = best_test();
     if (tests_made) {
@@ -627,11 +631,16 @@ static bool run_look_test(void)
  * out, and best.net should be a network like that. */
 static const float GENTLE[] = {0.03f, 0.1f, 0.1f};
 #define NGENTLE 3
-static float strength(double hours_a_round)
+static float part_now(const steps_t *s)
 {
     float part = 1;
-    for (int i = 0; i < nsteps && steps[i].round <= round_now; i++)
-        part = steps[i].part;
+    for (int i = 0; i < s->n && s->at[i].round <= round_now; i++)
+        part = s->at[i].part;
+    return part;
+}
+static float strength(double hours_a_round)
+{
+    const float part = part_now(&steps);
     if (part < 1)
         return full_alpha * part;
     if (!settles || hours_a_round <= 0 || save_hours <= 2 * NGENTLE * hours_a_round) /* too few rounds for both */
@@ -642,16 +651,36 @@ static float strength(double hours_a_round)
 }
 
 /* the text of --steps; false if it isn't rounds that go up, each with a strength from 0 to 1 */
-static bool read_steps(const char *text)
+static bool read_steps(const char *text, steps_t *s)
 {
-    for (int used; nsteps < (int)(sizeof steps / sizeof *steps); text++, nsteps++) {
-        if (sscanf(text, "%d:%f%n", &steps[nsteps].round, &steps[nsteps].part, &used) != 2)
+    for (int used; s->n < (int)(sizeof s->at / sizeof *s->at); text++, s->n++) {
+        if (sscanf(text, "%d:%f%n", &s->at[s->n].round, &s->at[s->n].part, &used) != 2)
             return false;
-        if (!(steps[nsteps].part > 0 && steps[nsteps].part <= 1) || (nsteps && steps[nsteps].round <= steps[nsteps - 1].round))
+        if (!(s->at[s->n].part > 0 && s->at[s->n].part <= 1) || (s->n && s->at[s->n].round <= s->at[s->n - 1].round))
             return false;
         text += used;
         if (*text != ',')
-            return nsteps++, !*text;
+            return s->n++, !*text;
+    }
+    return false;
+}
+/* the text of --roads: up to three goals, each with the length of the chain that its road starts with, if it isn't EARLY */
+static bool read_roads(const char *text)
+{
+    for (ngoals = 0; ngoals < MAX_ROADS; text++) {
+        int *goal = &goals[ngoals], *first = &firsts[ngoals], used;
+        *first = EARLY;
+        if (sscanf(text, "%d%n", goal, &used) != 1 || *goal <= SMALLEST + EARLY || *goal > 16)
+            return false;
+        text += used;
+        if (*text == ':') {
+            if (sscanf(++text, "%d%n", first, &used) != 1 || *first < 1 || *first > EARLY)
+                return false;
+            text += used;
+        }
+        ngoals++;
+        if (*text != ',')
+            return !*text;
     }
     return false;
 }
@@ -684,17 +713,21 @@ int main(int argc, char **argv)
         else if (!strcmp(k, "--look-games")) nlook = atoi(v);
         else if (!strcmp(k, "--alpha")) alpha = full_alpha = atof(v);
         else if (!strcmp(k, "--settle")) settles = atoi(v);
-        else if (!strcmp(k, "--steps")) {
-            if (!read_steps(v)) {
-                fprintf(stderr, "wrong --steps %s: it goes like 400:0.1,1800:0.03\n", v);
+        else if (!strcmp(k, "--steps") || !strcmp(k, "--early-steps")) {
+            if (!read_steps(v, k[2] == 's' ? &steps : &early_steps)) {
+                fprintf(stderr, "wrong %s %s: it goes like 400:0.1,1800:0.03\n", k, v);
                 return 2;
             }
         }
         else if (!strcmp(k, "--late")) late_part = atof(v);
         else if (!strcmp(k, "--tables")) gigabytes = atof(v);
         else if (!strcmp(k, "--head-start")) head_start = atof(v);
-        else if (!strcmp(k, "--roads")) /* to other tiles, for the tests: 10 is a 1024 */
-            ngoals = sscanf(v, "%d,%d,%d", &goals[0], &goals[1], &goals[2]);
+        else if (!strcmp(k, "--roads")) { /* to other tiles, for the tests: 10 is a 1024. 14,15:1,16 is what it does without */
+            if (!read_roads(v)) {
+                fprintf(stderr, "wrong --roads %s: it goes like 14,15:1,16\n", v);
+                return 2;
+            }
+        }
         else if (!strcmp(k, "--lambda")) lambda = atof(v);
         else if (!strcmp(k, "--unknown")) unknown = atof(v);
         else {
@@ -725,7 +758,7 @@ int main(int argc, char **argv)
     build_chain_rows();
     build_sets(STAGES, NSTAGES);
     for (int i = 0; i < ngoals && late_part > 0; i++)
-        build_road(goals[i], true);
+        build_road(goals[i], firsts[i], true);
     tests = calloc(KEEP_TESTS + 1, sizeof *tests);
     results = calloc(ntest > nlook ? ntest : nlook, sizeof *results);
     workers = calloc(threads, sizeof *workers);
@@ -790,6 +823,7 @@ int main(int argc, char **argv)
         const bool whole = done_in_round == 0; /* and not begun before a restart */
         const double start = seconds();
         alpha = strength(round);
+        early_alpha = early_steps.n ? full_alpha * part_now(&early_steps) : alpha;
         keep_at("training", PRACTICE);
         if (stopping || !run_test("testing"))
             break;

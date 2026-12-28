@@ -19,7 +19,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { LOOKUPS, type Part, SETS, SMALL_AT, STEP, setSize } from "./network.ts";
-import { FINE, FIRST, SMALLEST, longest, stageSize } from "./road.ts";
+import { EARLY, FINE, SMALLEST, inFile, longest, stageSize } from "./road.ts";
 import { reader, squeeze, writePieces } from "./squeeze.ts";
 
 const [path, folder] = process.argv.slice(2);
@@ -53,7 +53,7 @@ function weights(size: number, each: (cell: number, data: Buffer, at: number) =>
 
 mkdirSync(folder, { recursive: true });
 const parts: Part[] = [];
-const write = (data: Buffer, goal?: number) => void parts.push({ ...writePieces(folder, `network-${parts.length}`, data), goal });
+const write = (data: Buffer, goal?: number, from?: number) => void parts.push({ ...writePieces(folder, `network-${parts.length}`, data), goal, from });
 
 // native/net.h: a header, the tests, the weights, and since "2048NET2" the roads. A checksum ends it.
 const head = Buffer.from(take(72)), magic = head.toString("latin1", 0, 8);
@@ -106,28 +106,31 @@ function nearest(x: number): number {
 function packRoad(): void {
   // native/net.h, road_header_t: the scales and what an unlearned weight counts as, for each length of the chain
   const road = Buffer.from(take(16 + 8 * (CHAINS + 1) + 4));
-  const goal = road.readInt32LE(0), from = road.readInt32LE(8), last = longest(goal);
-  if (goal <= SMALLEST + FIRST || goal > 16 || road.readInt32LE(4) !== FIRST || from < FIRST || from > last) throw new Error("that isn't a road this page can use");
-  const starts = [0]; // where each length starts in the file, from FIRST on
-  for (let w = FIRST; w <= last; w++) starts.push(starts[starts.length - 1]! + stageSize(goal, w));
-  const cells = starts[starts.length - 1]!, skipped = starts[from - FIRST]!;
-  if (road.readUInt32LE(12) !== cells) throw new Error("that isn't a road this page can use");
+  const goal = road.readInt32LE(0), first = road.readInt32LE(4), from = road.readInt32LE(8), last = longest(goal);
+  if (goal <= SMALLEST + EARLY || goal > 16 || first < 1 || first > EARLY || from < first || from > last) throw new Error("that isn't a road this page can use");
+  const lengths = inFile(goal, first), starts = [0]; // where each of them starts in the file
+  for (const w of lengths) starts.push(starts[starts.length - 1]! + stageSize(goal, w));
+  if (road.readUInt32LE(12) !== starts[starts.length - 1]) throw new Error("that isn't a road this page can use");
+  const places: number[] = []; // and where each length starts in what the page gets: only those that play, the shortest first
+  let cells = 0;
+  for (let w = from; w <= last; cells += stageSize(goal, w++)) places[w] = cells;
 
-  const about = Buffer.alloc(12 + 8 * (last + 1 - from)), rest = starts.map(() => 0);
+  const about = Buffer.alloc(12 + 8 * (last + 1 - from)), rest: number[] = [];
   about.writeInt32LE(goal, 0);
   about.writeInt32LE(from, 4);
   road.copy(about, 8, 16 + 8 * (CHAINS + 1));
   for (let w = from; w <= last; w++) {
     // rounded as the player in C does it
-    const steps = (rest[w - FIRST] = Math.round(road.readFloatLE(16 + 4 * (CHAINS + 1) + 4 * w) * ROAD_STEPS));
+    const steps = (rest[w] = Math.round(road.readFloatLE(16 + 4 * (CHAINS + 1) + 4 * w) * ROAD_STEPS));
     about.writeFloatLE(road.readFloatLE(16 + 4 * w), 12 + 8 * (w - from));
     about.writeFloatLE((LOOKUPS * steps) / ROAD_STEPS, 16 + 8 * (w - from));
   }
-  const all = new Int16Array(cells - skipped);
-  let w = 0;
+  const all = new Int16Array(cells);
+  let i = 0;
   weights(4, (cell, data, at) => {
-    while (cell >= starts[w + 1]!) w++; // they come in order
-    if (cell >= skipped) all[cell - skipped] = nearest((data.readInt16LE(at) - rest[w]!) / (ROAD_STEPS * FINE));
+    while (cell >= starts[i + 1]!) i++; // they come in order
+    const w = lengths[i]!;
+    if (w >= from) all[places[w]! + cell - starts[i]!] = nearest((data.readInt16LE(at) - rest[w]!) / (ROAD_STEPS * FINE));
   });
-  write(Buffer.concat([about, squeeze(all, all)]), goal);
+  write(Buffer.concat([about, squeeze(all, all)]), goal, from);
 }

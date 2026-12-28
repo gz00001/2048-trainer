@@ -7,7 +7,8 @@
  * board they are written as codes: 13 is the smallest of the chain, which the next one has to be built beside, 14 the
  * one before it, and 15 any other. With two of them it is 14 and 15, with one it is 15.
  *
- * There are tables for each length of the chain, from FIRST on: until then the other part plays (engine.h). Its weights add up to a number x, and the chance is
+ * There are tables for each length of the chain, from the road's `first` on: until then the other part plays (engine.h).
+ * Its weights add up to a number x, and the chance is
  * scale / (1 + e^-x). The scale is about the best chance that boards with that chain have: early on that is small, and
  * without it the network would hardly see a difference between a good board and a lost one.
  *
@@ -28,7 +29,7 @@
 #define SMALLEST 5 /* the chain never goes below a 64: the last few tiles are played as they are */
 #define CHAINS 11
 #define DONE -1
-#define FIRST 4
+#define EARLY 4 /* shorter chains than this came to a road later than the others */
 
 typedef struct {
     u32 at, small, tab, small_tab, cube, square, base;
@@ -39,7 +40,8 @@ typedef struct {
 #define FINE 2048
 typedef struct {
     int goal; /* the tile on the way: 16 is a 65536 */
-    int from; /* it plays boards with at least this many tiles of the chain: those stages have started to learn */
+    int first; /* it has tables for chains with at least this many tiles */
+    int from;  /* it plays boards with at least this many: those stages have started to learn */
     size_t ncells;
     cell_t *cells;
     int16_t *weights;
@@ -168,13 +170,26 @@ static void know_nothing(road_t *R)
     for (int w = 0; w <= CHAINS; w++)
         R->scale[w] = 1, R->rest[w] = 0;
 }
-static road_t *build_road(int goal, bool to_learn)
+/* how many weights there are for one length of the chain, and which length a weight is for */
+static inline size_t stage_cells(const road_t *R, int w) { return (size_t)R->sets[w].tab * LARGE + (size_t)R->sets[w].small_tab * SMALL; }
+static inline int stage_of(const road_t *R, size_t i)
+{
+    int w = R->first;
+    while (i < R->sets[w].at || i - R->sets[w].at >= stage_cells(R, w))
+        w++;
+    return w;
+}
+/* The tables of the early lengths come after all others, the longest first: a road that didn't have them yet can get them,
+ * and what it knows stays where it is. */
+static road_t *build_road(int goal, int first, bool to_learn)
 {
     size_t at = 0;
     road_t *R = calloc(1, sizeof *R);
     R->goal = goal;
+    R->first = first;
     know_nothing(R);
-    for (int w = FIRST; w <= longest(R); w++) {
+    for (int k = EARLY; k <= longest(R) + EARLY - first; k++) {
+        const int w = k <= longest(R) ? k : longest(R) + EARLY - k;
         chain_set_t *s = &R->sets[w];
         const u32 codes = w < 3 ? w : 3, small = wanted(R, w) + (w == longest(R)); /* nothing, and the tiles before the one wanted */
         s->base = small + codes;

@@ -157,11 +157,16 @@ static void check_look_up(void)
     }
 }
 
-/* a board of a later stage starts with what the stage before knows about it */
+/* Weights that a check sets back to 0 still take memory, a whole page for each of them. A trainer on the same computer may
+ * need it, so forget_all() gives it back now and then.
+ *
+ * A board of a later stage starts with what the stage before knows about it. */
 static void check_inheritance(void)
 {
     for (int n = 0; n < 20000; n++) {
         u64 b = some_board(14);
+        if (n % 2000 == 0)
+            forget_all();
         u32 ix[LOOKUPS], old[LOOKUPS];
         int top = 0, fresh;
         for (int k = 0; k < 16; k++)
@@ -254,6 +259,8 @@ static void check_network_move(bool practice)
         int reward[4], best = -1, fresh, score;
         float top = 0, v[4];
         u32 ix[4][LOOKUPS];
+        if (n % 20000 == 0)
+            forget_all();
         all_moves(b, after, reward);
         for (int d = 0; d < 4; d++)
             if (reward[d] >= 0)
@@ -613,7 +620,7 @@ static void check_files(void)
     enum { N = 100000 };
     static u32 where[N], along[2][N];
     static cell_t was[N], road_was[2][N];
-    static const int ROADS[] = {10, 15};
+    static const int ROADS[] = {10, 11}, FIRSTS[] = {4, 1}; /* small ones: a trainer may need the memory */
     static const char file[] = "check.net";
     size_t n = 0;
     for (int i = 0; i < N; i++) {
@@ -636,8 +643,8 @@ static void check_files(void)
     /* Two roads, the second one still without its first stages. A weight is kept if it isn't what it started with, also
      * when its errors happen to add up to nothing (r is 0), as those of a well-trained one can. */
     for (int r = 0; r < 2; r++) {
-        road_t *R = build_road(ROADS[r], true);
-        R->from = r ? 6 : FIRST;
+        road_t *R = build_road(ROADS[r], FIRSTS[r], true);
+        R->from = r ? 2 : 4;
         R->apart = 0.5f + r;
         for (int w = R->from; w <= longest(R); w++)
             R->scale[w] = 1.0f / w, R->rest[w] = r ? -0.01f * w : 0;
@@ -645,14 +652,14 @@ static void check_files(void)
             for (size_t i = R->sets[w].at, end = R->sets[w].small + (size_t)R->sets[w].small_tab * SMALL; i < end; i++)
                 R->cells[i].w = R->rest[w];
         for (int i = 0; i < N; i++) {
-            const u32 at = along[r][i] = i ? R->sets[R->from].at + next_random64(&seed) % (R->ncells - R->sets[R->from].at) : R->ncells - 1;
+            const int stage = i < 2 ? (i ? longest(R) : R->from) : R->from + (int)(next_random64(&seed) % (longest(R) + 1 - R->from));
+            const u32 at = along[r][i] = i ? R->sets[stage].at + next_random64(&seed) % stage_cells(R, stage) : R->sets[stage].at + stage_cells(R, stage) - 1;
             const u64 z = next_random64(&seed);
             const float size = exp2f((z & 1023) / 1023.0f * 20 - 6);
             u32 bits;
             memcpy(&bits, &size, 4);
-            int w = R->from;
-            while (w < longest(R) && at >= R->sets[w + 1].at)
-                w++;
+            const int w = stage_of(R, at);
+            OK(w == stage, "road %d: weight %u belongs to %d tiles, not %d", r, at, w, stage);
             R->cells[at] = (cell_t){i % 4 ? ((z >> 10 & 0xffff) / 32768.0f - 1) * 15 : R->rest[w], bits >> 16, i % 4 > 1 ? (int16_t)((z >> 40 & 0x7fff) | 1) : 0};
         }
         for (int i = 0; i < N; i++)
@@ -681,7 +688,7 @@ static void check_files(void)
             OK(access("check.net.new", F_OK), "leaves half a file behind");
         }
         forget_all();
-        OK(!learned() && roads[15]->from == CHAINS && roads[15]->scale[7] == 1 && !roads[15]->rest[7] && !roads[10]->cells[along[0][0]].a, "forgets everything");
+        OK(!learned() && roads[11]->from == CHAINS && roads[11]->scale[5] == 1 && !roads[11]->rest[5] && !roads[10]->cells[along[0][0]].a, "forgets everything");
         tests_made = round_now = 0, moves = games = 0, done_in_round = 0, unknown = 0;
         memset(tests, 0, 2 * sizeof *tests);
         OK(read_net(file, true) == 1, "can't read %s", file);
@@ -703,12 +710,10 @@ static void check_files(void)
         OK(learned() == n, "%zu weights, not %zu", learned(), n);
         for (int r = 0, fresh = 0; r < 2; r++, fresh = 0) {
             const road_t *R = roads[ROADS[r]];
-            OK(R->from == (r ? 6 : FIRST) && R->apart == 0.5f + r && R->scale[6] == (r ? 1 / 6.0f : 1), "road %d starts with %d, %f, %f", r, R->from, R->apart, R->scale[6]);
+            OK(R->first == FIRSTS[r] && R->from == (r ? 2 : 4) && R->apart == 0.5f + r && R->scale[5] == (r ? 1 / 5.0f : 1), "road %d starts with %d, %f, %f", r, R->from, R->apart, R->scale[5]);
             for (int i = 0; i < N; i++) {
                 const cell_t *c = &R->cells[along[r][i]], *o = &road_was[r][i];
-                int w = R->from;
-                while (w < longest(R) && along[r][i] >= R->sets[w + 1].at)
-                    w++;
+                const int w = stage_of(R, along[r][i]);
                 if (!o->r && in_steps(o->w) == in_steps(R->rest[w])) {
                     OK(c->w == R->rest[w] && !c->a, "road %d: a weight that nobody has learned is %f, not %f", r, c->w, R->rest[w]);
                     fresh++;
@@ -755,7 +760,7 @@ static void check_files(void)
     OK(fwrite(whole, 1, size - 12, old) == size - 12 && fwrite(&sum.sum, 8, 1, old) == 1 && fclose(old) == 0 && !truncate(file, size - 4), "can't write the old file");
     free(whole);
     round_now = 0;
-    OK(read_net(file, true) == 1 && round_now == 7 && roads[15]->from == CHAINS, "can't read a file without roads");
+    OK(read_net(file, true) == 1 && round_now == 7 && roads[11]->from == CHAINS, "can't read a file without roads");
     unlink(file);
     OK(read_net(file, true) == 0, "found a file that isn't there");
     OK(!learned(), "weights are left over");
@@ -837,8 +842,12 @@ static void check_roads(void)
         {0xb876010203000000, 10, 0x9876010203000000}, /* the same after two steps */
         {0x0000000000000021, 0, 0},
     };
-    const int before[] = {roads[10]->from, roads[15]->from};
-    roads[10]->from = roads[15]->from = FIRST;
+    road_t *others[17];
+    memcpy(others, roads, sizeof others);
+    memset(roads, 0, sizeof roads);
+    build_road(10, 4, true);
+    build_road(15, 1, true);
+    roads[10]->from = roads[15]->from = 4;
     for (size_t i = 0; i < sizeof on / sizeof *on; i++) {
         uint8_t cells16[16];
         u64 b = 0, want = 0;
@@ -857,7 +866,76 @@ static void check_roads(void)
         wanted_length = chain_of(R, cells16, &want, &pair);
         OK(b == want && length == wanted_length, "%016llx is seen as %016llx", (long long)on[i].board, (long long)b);
     }
-    roads[10]->from = before[0], roads[15]->from = before[1];
+    /* once the road to a 32768 starts with its first tile, it leads all the way from there */
+    static const struct { u64 board; int goal, length; u64 seen; } early[] = {
+        {0xe021030000000000, 15, 1, 0xe021030000000000},
+        {0xecb1030000000000, 15, 1, 0xecb1030000000000}, /* no 8192 yet */
+        {0xed21030000000000, 15, 2, 0xed21030000000000},
+        {0xedc1030000000000, 15, 3, 0xedc1030000000000},
+        {0xf021030000000000, 15, 1, 0xe021030000000000}, /* another 16384 beside a 32768 */
+        {0xfe21030000000000, 15, 2, 0xed21030000000000}, /* and an 8192 beside those two is the same job once more */
+        {0xfed1030000000000, 15, 3, 0xedc1030000000000},
+    };
+    roads[15]->from = 1;
+    for (size_t i = 0; i < sizeof early / sizeof *early; i++) {
+        uint8_t cells16[16];
+        u64 b = 0;
+        int length = 0;
+        for (int k = 0; k < 16; k++)
+            cells16[k] = early[i].board >> 4 * k & 15;
+        const road_t *R = road_of(cells16, &b, &length);
+        OK((R ? R->goal : 0) == early[i].goal && length == early[i].length, "%016llx is on the road to %d with %d tiles", (long long)early[i].board, R ? R->goal : 0, length);
+        for (int k = 0; k < 16; k++)
+            OK(cells16[k] == (early[i].seen >> 4 * k & 15), "cell %d of %016llx is seen as %d", k, (long long)early[i].board, cells16[k]);
+    }
+    memcpy(roads, others, sizeof others);
+}
+
+/* A road that used to start with four tiles gets its first ones: what it knows stays, and the new part starts to learn. */
+static void check_longer_road(void)
+{
+    enum { N = 4000 };
+    static const char file[] = "check-road.net";
+    static cell_t was[N];
+    static u32 along[N];
+    u64 size;
+    road_t *before[17];
+    memcpy(before, roads, sizeof before);
+    memset(roads, 0, sizeof roads);
+    forget_all();
+    road_t *R = build_road(15, 4, true);
+    R->from = 4;
+    for (int w = 4; w <= longest(R); w++)
+        R->scale[w] = 1.0f / w;
+    for (int i = 0; i < N; i++) {
+        along[i] = i ? next_random64(&seed) % R->ncells : R->ncells - 1;
+        R->cells[along[i]] = (cell_t){(i % 200 - 100) / 16.0f, 0x4000 + i % 100, i};
+    }
+    for (int i = 0; i < N; i++)
+        was[i] = R->cells[along[i]];
+    OK(write_net(file, &size), "can't write %s", file);
+    const size_t old = R->ncells;
+    munmap(R->cells, old * sizeof *R->cells);
+    memset(roads, 0, sizeof roads);
+    R = build_road(15, 1, true);
+    OK(R->ncells > old && read_net(file, true) == 1, "a road from the first tile on can't start with one from the fourth");
+    OK(roads[15] == R && R->first == 1 && R->from == 4 && R->scale[5] == 0.2f, "it starts with %d and plays from %d", R->first, R->from);
+    for (int i = 0; i < N; i++)
+        OK(fabsf(R->cells[along[i]].w - was[i].w) < 0.6f / FINE, "weight %u is %f, not %f", along[i], R->cells[along[i]].w, was[i].w);
+    for (size_t i = old; i < R->ncells; i++)
+        OK(!R->cells[i].w && !R->cells[i].a, "the new part knows something already");
+    for (int length = 1; length <= longest(R); length++) /* every length has a table of its own */
+        for (int other = 1; other < length; other++) {
+            const size_t a = R->sets[length].at, b = R->sets[other].at;
+            OK(a + stage_cells(R, length) <= b || b + stage_cells(R, other) <= a, "%d and %d tiles share weights", length, other);
+        }
+    memset(roads, 0, sizeof roads);
+    build_road(15, 4, true);
+    R = roads[15];
+    OK(read_net(file, true) == 1 && R->from == 4, "the old road can't be read any more");
+    unlink(file);
+    forget_all();
+    memcpy(roads, before, sizeof before);
 }
 
 /* playing and learning for a while must make it better at the game */
@@ -897,25 +975,40 @@ static void check_progress(void)
     printf("learning: %.0f points at first, %.0f after 1,400 games\n", early, late);
 }
 
-int main(void)
+/* all of it, or only the parts that are named: ./check roads longer_road */
+static bool wanted_part(const char *name, int argc, char **argv)
+{
+    bool any = argc < 2;
+    for (int i = 1; i < argc; i++)
+        any |= !strcmp(argv[i], name);
+    return any;
+}
+#define PART(name, ...)                       \
+    do {                                      \
+        if (wanted_part(#name, argc, argv))   \
+            check_##name(__VA_ARGS__);        \
+        forget_all();                         \
+    } while (0)
+int main(int argc, char **argv)
 {
     build_rows();
     build_sets(STAGES, NSTAGES);
-    check_moves();
-    check_games();
-    check_look_up();
-    check_inheritance();
-    check_learning();
-    check_network_move(false);
-    check_network_move(true);
-    check_practice();
-    check_tables();
-    check_best();
-    check_best_ahead();
-    check_files();
-    check_the_end();
-    check_roads();
-    check_progress();
+    PART(moves);
+    PART(games);
+    PART(look_up);
+    PART(inheritance);
+    PART(learning);
+    PART(network_move, false);
+    PART(network_move, true);
+    PART(practice);
+    PART(tables);
+    PART(best);
+    PART(best_ahead);
+    PART(files);
+    PART(the_end);
+    PART(roads);
+    PART(longer_road);
+    PART(progress);
     printf("all good\n");
     return 0;
 }

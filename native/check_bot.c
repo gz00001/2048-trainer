@@ -223,7 +223,7 @@ static void check_road(void)
     int longer = 0, merged = 0, apart = 0;
     build_chain_rows();
     for (int goal = 15; goal <= 16; goal++) {
-        const road_t *R = build_road(goal, false);
+        const road_t *R = build_road(goal, 4, false);
         for (int n = 0; n < 300000; n++) {
             uint8_t cells[16] = {0}, out[16];
             u64 b, x, after[4];

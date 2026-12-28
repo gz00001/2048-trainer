@@ -402,7 +402,7 @@ static inline size_t frozen_at(size_t i)
     const set_t *S = end_set();
     return i < sets[0].at ? i - S->small : i - S->at + (SMALL << 16);
 }
-static void room_for_the_end(void)
+static inline void room_for_the_end(void)
 {
     if (frozen)
         return;
