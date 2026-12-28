@@ -345,6 +345,7 @@ static void write_status(void)
         add(&t, "%.1f", temp);
     add(&t, ",\"maxTemp\":%g,\"gen\":%d,\"threads\":%d,\"progress\":%.5f,\"movesPerSec\":%.0f,\"moves\":%lld,\"games\":%lld,\"alpha\":%.6g,\"recentAvg\":%.0f,\"testGames\":%d,\"saveEvery\":%.0f,", max_temp, round_now, threads,
         progress(), speed, (long long)moves, (long long)games, alpha, recent_avg, ntest, save_hours * 3600);
+    add(&t, "\"lookGames\":%d,\"looking\":%s,", nlook, job == LOOK_TEST ? "true" : "false");
     const test_t *best = best_test();
     if (tests_made) {
         add(&t, "\"start\":");
@@ -608,7 +609,7 @@ static bool run_look_test(void)
 {
     test_t t;
     const double start = seconds();
-    if (!play_tests("testing with lookahead", LOOK_TEST, nlook, &t))
+    if (!play_tests("testing", LOOK_TEST, nlook, &t))
         return false;
     t.best = LOOKED;
     remember_test(t);
