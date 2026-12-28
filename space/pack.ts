@@ -18,7 +18,7 @@
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { LOOKUPS, type Part, SETS, SMALL_AT, STEP, setSize } from "./network.ts";
+import { LOOKUPS, type Part, SETS, SMALL_AT, STEP, TALL, setSize } from "./network.ts";
 import { FINE, FIRST, SMALLEST, longest, stageSize } from "./road.ts";
 import { reader, squeeze, writePieces } from "./squeeze.ts";
 
@@ -55,13 +55,16 @@ mkdirSync(folder, { recursive: true });
 const parts: Part[] = [];
 const write = (data: Buffer, goal?: number) => void parts.push({ ...writePieces(folder, `network-${parts.length}`, data), goal });
 
-// native/net.h: a header, the tests, the weights, and since "2048NET2" the roads. A checksum ends it.
+// native/net.h: a header, the tests, since "2048NET3" what large tiles add, the weights, and since "2048NET2" the roads. A
+// checksum ends it.
 const head = Buffer.from(take(72)), magic = head.toString("latin1", 0, 8);
-if (!["2048NET1", "2048NET2"].includes(magic) || STAGES.some((from, i) => head.readInt32LE(12 + 4 * i) !== from)) throw new Error("that isn't a network this page can use");
+if (!["2048NET1", "2048NET2", "2048NET3"].includes(magic) || STAGES.some((from, i) => head.readInt32LE(12 + 4 * i) !== from)) throw new Error("that isn't a network this page can use");
 if (head.readFloatLE(44) !== 0) throw new Error("this page expects unknown boards to count as 0");
 take(head.readInt32LE(36) * 112);
+const tall = Buffer.alloc(4 * TALL);
+if (magic === "2048NET3") for (let data = Buffer.from(take(8 * TALL)), i = 0; i < TALL; i++) data.copy(tall, 4 * i, 8 * i, 8 * i + 4);
 packSets();
-for (let roads = magic === "2048NET2" ? take(4).readUInt32LE() : 0; roads; roads--) packRoad();
+for (let roads = magic !== "2048NET1" ? take(4).readUInt32LE() : 0; roads; roads--) packRoad();
 take(8);
 if (next(1)) throw new Error("there is more in the network's file than there should be");
 writeFileSync(join(folder, "network.json"), JSON.stringify(parts) + "\n");
@@ -93,7 +96,8 @@ function packSets(): void {
     const all = new Int16Array(set.learned.length);
     all.set(set.large);
     all.set(set.small, set.large.length);
-    write(squeeze(all, set.learned));
+    const packed = squeeze(all, set.learned);
+    write(set === sets[sets.length - 1] ? Buffer.concat([tall, packed]) : packed);
   }
 }
 

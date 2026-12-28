@@ -24,6 +24,11 @@ export type Part = {
 };
 /** the weights are whole numbers of this */
 export const STEP = 8;
+/**
+ * Larger tiles than an 8192 are halved before the network sees them (player.ts), and then boards look the same that aren't.
+ * Which tiles from a 128 up are really there adds this many different amounts to a board's value.
+ */
+export const TALL_FROM = 7, TALL = 512;
 
 export const LARGE = [
   [0, 1, 2, 3, 4, 5],
@@ -88,23 +93,28 @@ export function unpack(data: ArrayBuffer, from: number, all: Int16Array): void {
 export class Network {
   private large: Int16Array[] = [];
   private small: Int16Array[] = [];
+  private tall = new Float32Array(TALL);
 
   /** how many sets there are so far */
   get sets(): number {
     return this.large.length;
   }
 
-  /** The next set, as pack.ts packed it, unzipped. */
+  /** The next set, as pack.ts packed it, unzipped. What large tiles add comes with the last one. */
   add(data: ArrayBuffer): void {
-    const s = this.sets, size = setSize(s);
+    const s = this.sets, size = setSize(s), last = s === SETS.length - 1;
     const all = new Int16Array(size + SMALL_AT).fill(s ? NEVER : 0);
-    unpack(data, 0, all);
+    if (last) this.tall = new Float32Array(data.slice(0, 4 * TALL));
+    unpack(data, last ? 4 * TALL : 0, all);
     this.large.push(all.subarray(0, size));
     this.small.push(all.subarray(size));
   }
 
-  /** What a board is worth. Its largest tile is an 8192 at most, and the set for it is there. */
-  value(b: Uint8Array): number {
+  /**
+   * What a board is worth. Its largest tile is an 8192 at most, and the set for it is there. `which` says which tiles from
+   * a 128 up were there before they were halved, a bit for each, and is 0 if none were.
+   */
+  value(b: Uint8Array, which = 0): number {
     let top = 0;
     for (let k = 0; k < 16; k++) if (b[k]! > top) top = b[k]!;
     const s = top < 12 ? 0 : top < 13 ? 1 : 2, base = SETS[s]!.base, tab = base ** 6;
@@ -121,7 +131,7 @@ export class Network {
         const w = small[(p << 16) | b[SMALL_CELLS[c]!]! | (b[SMALL_CELLS[c + 1]!]! << 4) | (b[SMALL_CELLS[c + 2]!]! << 8) | (b[SMALL_CELLS[c + 3]!]! << 12)]!;
         sum += w === NEVER ? this.inheritedSmall(s, p, c, b) : w;
       }
-    return sum * STEP;
+    return sum * STEP + this.tall[which]!;
   }
 
   /** A weight nobody has learned yet counts as the same one in the set before, whose largest tile stands for larger ones. */

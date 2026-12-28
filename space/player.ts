@@ -7,7 +7,7 @@
  * 3 left.
  */
 import { Table } from "./endgame.ts";
-import { Network, turned } from "./network.ts";
+import { Network, TALL_FROM, turned } from "./network.ts";
 import { type Road, roadOf } from "./road.ts";
 
 const HALVE_FROM = 14; // a 16384
@@ -60,17 +60,23 @@ export const largest = (b: Uint8Array): number => {
  * 32768 16384 2048 looks like 16384 8192 2048, and like 8192 4096 2048: halving all tiles above a gap changes nothing
  * about which of them can be merged now. The network has practised most with an 8192, so from a 16384 on it gets to see
  * the board halved as often as that takes.
+ *
+ * Returns which tiles from a 128 up were there, a bit for each, or 0 if nothing is halved. A 65536 counts as a 32768,
+ * because practice has none.
  */
-function halve(b: Uint8Array, to: Uint8Array): void {
+function halve(b: Uint8Array, to: Uint8Array): number {
+  let which = 0;
   to.set(b);
   for (let top; (top = largest(to)) >= HALVE_FROM; ) {
     let there = 0, gap = top - 1;
     for (let k = 0; k < 16; k++) there |= 1 << to[k]!;
+    if (top < 16 && !which) which = there >> TALL_FROM;
     while (gap && (there >> gap) & 1) gap--;
     if (!gap) break; // every tile from 2 up: nothing to halve
     for (let k = 0; k < 16; k++) if (to[k]! > gap) to[k]!--;
   }
   for (let k = 0; k < 16; k++) if (to[k]! > 13) to[k] = 13;
+  return which;
 }
 
 const boards = (n: number) => Array.from({ length: n }, () => new Uint8Array(16));
@@ -153,8 +159,8 @@ export class Player {
           let v = WON;
           if (wall < 0 || points < 65536) {
             v = move(small, d, smallAfter);
-            halve(nextAfter, smallAfter);
-            v += network.value(smallAfter);
+            const which = halve(nextAfter, smallAfter);
+            v += network.value(smallAfter, which);
           }
           if (!any || v > top) top = v;
           any = true;
