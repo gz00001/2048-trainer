@@ -169,8 +169,9 @@ test("the trainer trains, reports, pauses, saves and carries on", opts, async ()
   });
   await t.stop();
   assert.ok(Math.abs(plays(copy, 40) - tested) <= 0.5, `it plays like the tested network: ${plays(copy, 40)}, not ${tested}`);
-  const ahead = plays(copy, 40, "--look", "1");
-  assert.ok(ahead > 1.3 * tested, `looking ahead should help: ${ahead} against ${tested}`);
+  // not against those 40 games: they made it the new best, so they went better than most
+  const without = plays(copy, 200), ahead = plays(copy, 200, "--look", "1");
+  assert.ok(ahead > 1.3 * without, `looking ahead should help: ${ahead} against ${without}`);
 
   // a damaged file: the best network takes over; both damaged: it doesn't start over by itself
   const damage = (path: string) => {
