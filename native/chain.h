@@ -35,15 +35,29 @@ typedef struct {
     u32 at, small, tab, small_tab, cube, square, base;
     u16 digits[4096];
 } chain_set_t;
-/* Training needs how every weight learns (cells). Playing needs only the weights, in steps of 1/FINE: a quarter of the
- * memory. */
+/* Playing needs only the weights, in steps of 1/FINE. Training needs how every weight learns too, as in a cell_t
+ * (engine.h), but there are so many that they get 4 bytes with everything. In `rate`, from the top: 5 bits for the power
+ * of two that `a` is nearest to (0: it never learned), 1 for the sign of `r`, and 10 for the root of its size, which
+ * makes the steps finer the closer it is to 0.
+ *
+ * `root` is the root of the weight in UNITs, with the weight's sign, for the same reason: nearly all weights are below
+ * 0.125, and there it is 11 times finer than FINE or more. What a weight learns is rounded up or down by chance, and at
+ * a low strength that moves it further than what it learned. In steps of 1/FINE that was five times as much. */
 #define FINE 2048
+#define MOST 4 /* the largest weight */
+#define UNIT (MOST / (32767.0f * 32767))
+typedef struct {
+    int16_t root;
+    u16 rate;
+} road_cell_t;
+#define ROOTS 1023
+#define SEEN_FROM 122 /* 1 in those 5 bits is a float with an exponent of this + 1: 2^-4. 31 is 2^26 */
 typedef struct {
     int goal; /* the tile on the way: 16 is a 65536 */
     int first; /* it has tables for chains with at least this many tiles */
     int from;  /* it plays boards with at least this many: those stages have started to learn */
     size_t ncells;
-    cell_t *cells;
+    road_cell_t *cells;
     int16_t *weights;
     float scale[CHAINS + 1];
     float rest[CHAINS + 1]; /* what a weight that nobody has learned counts as */
@@ -261,17 +275,83 @@ static inline void chain_fetch(const road_t *R, const u32 *ix)
 }
 static inline float chain_sum(const road_t *R, const u32 *ix)
 {
+    int64_t sum = 0;
     if (!R->cells) {
-        int sum = 0;
         for (int i = 0; i < LOOKUPS; i++)
             sum += R->weights[ix[i]];
         return sum * (1.0f / FINE);
     }
-    float sum[4] = {0};
-    for (int i = 0; i < LOOKUPS; i++)
-        sum[i & 3] += R->cells[ix[i]].w;
-    return (sum[0] + sum[1]) + (sum[2] + sum[3]);
+    for (int i = 0; i < LOOKUPS; i++) {
+        const int root = R->cells[ix[i]].root;
+        sum += root * abs(root);
+    }
+    return sum * UNIT;
 }
+
+static inline int16_t in_steps(float w) { return lrintf(fminf(fmaxf(w * FINE, -32767), 32767)); }
+static inline cell_t full_cell(road_cell_t c)
+{
+    const int seen = c.rate >> 11, root = c.rate & ROOTS, r = lrintf(root * root * (32767.0f / (ROOTS * ROOTS)));
+    return (cell_t){.w = c.root * abs(c.root) * UNIT, .a = seen ? (seen + SEEN_FROM) << 7 : 0, .r = c.rate >> 10 & 1 ? -r : r};
+}
+static inline road_cell_t small_cell(cell_t c)
+{
+    const int seen = ((c.a + 64) >> 7) - SEEN_FROM, root = lrintf(sqrtf(abs(c.r) / 32767.0f) * ROOTS);
+    return (road_cell_t){lrintf(copysignf(fminf(sqrtf(fabsf(c.w) / UNIT), 32767), c.w)), (c.a ? seen < 1 ? 1 : seen > 31 ? 31 : seen : 0) << 11 | (c.r < 0) << 10 | root};
+}
+#ifdef WITH_NEON
+/* learn_board() of engine.h for a road. All three numbers are rounded up or down by chance, so that on average they come
+ * out as they would in full, however small the step. */
+static inline float learn_road_board(road_cell_t *all, const u32 *ix, float err, float alpha, uint32x4_t *rnd)
+{
+    if (err == 0)
+        return 0;
+    const float32x4_t one = vdupq_n_f32(1), e = vdupq_n_f32(err), size = vabsq_f32(e);
+    const uint32x4_t low = vdupq_n_u32(0xffff), zero = vdupq_n_u32(0);
+    float32x4_t rates = vdupq_n_f32(0);
+#define CHANCE(n) vmulq_n_f32(vaddq_f32(vcvtq_f32_u32(n), vdupq_n_f32(0.5f)), 1 / 65536.0f) /* of 16 bits */
+/* the root of x: the whole number below it, or the next as often as x is on its way to that one's square */
+#define ROOT(x, n, most)                                                                                                \
+    ({                                                                                                                  \
+        const float32x4_t x_ = (x), under = vrndmq_f32(vsqrtq_f32(x_)), chance = CHANCE(n);                             \
+        const uint32x4_t up = vcltq_f32(vmulq_f32(chance, vfmaq_n_f32(one, under, 2)), vfmsq_f32(x_, under, under));    \
+        vminq_u32(vsubq_u32(vcvtq_u32_f32(under), up), vdupq_n_u32(most));                                              \
+    })
+    for (int i = 0; i < LOOKUPS; i += 4) {
+        u32 *c0 = (u32 *)&all[ix[i]], *c1 = (u32 *)&all[ix[i + 1]], *c2 = (u32 *)&all[ix[i + 2]], *c3 = (u32 *)&all[ix[i + 3]];
+        uint32x4_t c = vld1q_lane_u32(c3, vld1q_lane_u32(c2, vld1q_lane_u32(c1, vld1q_lane_u32(c0, zero, 0), 1), 2), 3);
+        const uint32x4_t seen = vshrq_n_u32(c, 27), never = vceqzq_u32(seen);
+        float32x4_t w = vcvtq_f32_s32(vshrq_n_s32(vshlq_n_s32(vreinterpretq_s32_u32(c), 16), 16));
+        w = vmulq_f32(w, vabsq_f32(w));
+        float32x4_t a = vreinterpretq_f32_u32(vbicq_u32(vshlq_n_u32(vaddq_u32(seen, vdupq_n_u32(SEEN_FROM)), 23), never));
+        float32x4_t root = vcvtq_f32_u32(vandq_u32(vshrq_n_u32(c, 16), vdupq_n_u32(ROOTS)));
+        float32x4_t rate = vmulq_n_f32(vmulq_f32(root, root), 1.0f / (ROOTS * ROOTS));
+        float32x4_t r = vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(rate), vandq_u32(vshlq_n_u32(c, 5), vdupq_n_u32(1u << 31))));
+        rate = vbslq_f32(never, one, rate);
+        rates = vaddq_f32(rates, rate);
+        a = vaddq_f32(a, size);
+        r = vaddq_f32(r, vdivq_f32(vfmsq_f32(e, r, size), a));
+        const uint32x4_t n = noise(rnd), m = noise(rnd);
+        w = vfmaq_n_f32(w, rate, alpha * err / LOOKUPS / UNIT);
+        const int32x4_t w_size = vreinterpretq_s32_u32(ROOT(vabsq_f32(w), vandq_u32(n, low), 32767));
+        const int32x4_t w_out = vbslq_s32(vcltzq_f32(w), vnegq_s32(w_size), w_size);
+        /* the next power of two up as often as `a` is on its way there */
+        int32x4_t seen_out = vsubq_s32(vreinterpretq_s32_u32(vshrq_n_u32(vaddq_u32(vreinterpretq_u32_f32(a), vshrq_n_u32(m, 9)), 23)), vdupq_n_s32(SEEN_FROM));
+        seen_out = vmaxq_s32(vminq_s32(seen_out, vdupq_n_s32(31)), vdupq_n_s32(1));
+        const uint32x4_t root_out = ROOT(vmulq_n_f32(vabsq_f32(r), ROOTS * ROOTS), vshrq_n_u32(n, 16), ROOTS);
+        c = vorrq_u32(vandq_u32(vreinterpretq_u32_s32(w_out), low), vshlq_n_u32(root_out, 16));
+        c = vorrq_u32(c, vshrq_n_u32(vandq_u32(vreinterpretq_u32_f32(r), vdupq_n_u32(1u << 31)), 5));
+        c = vorrq_u32(c, vshlq_n_u32(vreinterpretq_u32_s32(seen_out), 27));
+        vst1q_lane_u32(c0, c, 0);
+        vst1q_lane_u32(c1, c, 1);
+        vst1q_lane_u32(c2, c, 2);
+        vst1q_lane_u32(c3, c, 3);
+    }
+#undef ROOT
+#undef CHANCE
+    return alpha * err / LOOKUPS * vaddvq_f32(rates);
+}
+#endif
 static inline float as_part(float x) { return 1 / (1 + expf(-x)); } /* of the scale */
 static inline float as_chance(const road_t *R, float x, int length) { return R->scale[length] * as_part(x); }
 

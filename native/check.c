@@ -3,8 +3,8 @@
  * that what the trainer saves comes back.
  *   gcc -O2 -mcpu=native -fno-strict-aliasing -o check check.c -lpthread -lm && ./check
  */
-#include "endgame.h"
-#include "net.h"
+#pragma GCC diagnostic ignored "-Wunused-function" /* most of late.h is for the trainer */
+#include "late.h"
 #include <limits.h>
 #include <signal.h>
 #include <sys/resource.h>
@@ -650,7 +650,7 @@ static void check_files(void)
             R->scale[w] = 1.0f / w, R->rest[w] = r ? -0.01f * w : 0;
         for (int w = R->from; w <= longest(R) && r; w++) /* as a stage that starts to learn (late.h) */
             for (size_t i = R->sets[w].at, end = R->sets[w].small + (size_t)R->sets[w].small_tab * SMALL; i < end; i++)
-                R->cells[i].w = R->rest[w];
+                R->cells[i] = rest_of(R, w);
         for (int i = 0; i < N; i++) {
             const int stage = i < 2 ? (i ? longest(R) : R->from) : R->from + (int)(next_random64(&seed) % (longest(R) + 1 - R->from));
             const u32 at = along[r][i] = i ? R->sets[stage].at + next_random64(&seed) % stage_cells(R, stage) : R->sets[stage].at + stage_cells(R, stage) - 1;
@@ -660,10 +660,10 @@ static void check_files(void)
             memcpy(&bits, &size, 4);
             const int w = stage_of(R, at);
             OK(w == stage, "road %d: weight %u belongs to %d tiles, not %d", r, at, w, stage);
-            R->cells[at] = (cell_t){i % 4 ? ((z >> 10 & 0xffff) / 32768.0f - 1) * 15 : R->rest[w], bits >> 16, i % 4 > 1 ? (int16_t)((z >> 40 & 0x7fff) | 1) : 0};
+            R->cells[at] = small_cell((cell_t){i % 4 ? ((z >> 10 & 0xffff) / 32768.0f - 1) * 15 : R->rest[w], bits >> 16, i % 4 > 1 ? (int16_t)((z >> 40 & 0x7fff) | 1) : 0});
         }
         for (int i = 0; i < N; i++)
-            road_was[r][i] = R->cells[along[r][i]];
+            road_was[r][i] = full_cell(R->cells[along[r][i]]);
     }
     tests = calloc(KEEP_TESTS + 1, sizeof *tests);
     tests[0] = (test_t){.at = 1, .avg = 1234.5, .best = 1};
@@ -688,7 +688,7 @@ static void check_files(void)
             OK(access("check.net.new", F_OK), "leaves half a file behind");
         }
         forget_all();
-        OK(!learned() && roads[11]->from == CHAINS && roads[11]->scale[5] == 1 && !roads[11]->rest[5] && !roads[10]->cells[along[0][0]].a, "forgets everything");
+        OK(!learned() && roads[11]->from == CHAINS && roads[11]->scale[5] == 1 && !roads[11]->rest[5] && !roads[10]->cells[along[0][0]].rate, "forgets everything");
         tests_made = round_now = 0, moves = games = 0, done_in_round = 0, unknown = 0;
         memset(tests, 0, 2 * sizeof *tests);
         OK(read_net(file, true) == 1, "can't read %s", file);
@@ -712,14 +712,14 @@ static void check_files(void)
             const road_t *R = roads[ROADS[r]];
             OK(R->first == FIRSTS[r] && R->from == (r ? 2 : 4) && R->apart == 0.5f + r && R->scale[5] == (r ? 1 / 5.0f : 1), "road %d starts with %d, %f, %f", r, R->from, R->apart, R->scale[5]);
             for (int i = 0; i < N; i++) {
-                const cell_t *c = &R->cells[along[r][i]], *o = &road_was[r][i];
+                const cell_t now = full_cell(R->cells[along[r][i]]), *c = &now, *o = &road_was[r][i];
                 const int w = stage_of(R, along[r][i]);
                 if (!o->r && in_steps(o->w) == in_steps(R->rest[w])) {
-                    OK(c->w == R->rest[w] && !c->a, "road %d: a weight that nobody has learned is %f, not %f", r, c->w, R->rest[w]);
+                    OK(fabsf(c->w - R->rest[w]) < 1e-4f && !c->a, "road %d: a weight that nobody has learned is %f, not %f", r, c->w, R->rest[w]);
                     fresh++;
                     continue;
                 }
-                OK(fabsf(c->w - o->w) < 0.6f / FINE, "road %d: weight %u is %f, not %f", r, along[r][i], c->w, o->w);
+                OK(fabsf(c->w - o->w) < 1.0f / FINE, "road %d: weight %u is %f, not %f", r, along[r][i], c->w, o->w);
                 OK(fabsf(size_of(c) / size_of(o) - 1) < 0.14 && abs(c->r - o->r) < 280, "road %d: weight %u learns at %d, not %d", r, along[r][i], c->r, o->r);
             }
             OK(fresh > N / 5 && fresh < N / 3, "road %d: %d weights that nobody has learned", r, fresh);
@@ -909,10 +909,10 @@ static void check_longer_road(void)
         R->scale[w] = 1.0f / w;
     for (int i = 0; i < N; i++) {
         along[i] = i ? next_random64(&seed) % R->ncells : R->ncells - 1;
-        R->cells[along[i]] = (cell_t){(i % 200 - 100) / 16.0f, 0x4000 + i % 100, i};
+        R->cells[along[i]] = small_cell((cell_t){(i % 200 - 100) / 16.0f, 0x4000 + i % 100, i});
     }
     for (int i = 0; i < N; i++)
-        was[i] = R->cells[along[i]];
+        was[i] = full_cell(R->cells[along[i]]);
     OK(write_net(file, &size), "can't write %s", file);
     const size_t old = R->ncells;
     munmap(R->cells, old * sizeof *R->cells);
@@ -921,9 +921,9 @@ static void check_longer_road(void)
     OK(R->ncells > old && read_net(file, true) == 1, "a road from the first tile on can't start with one from the fourth");
     OK(roads[15] == R && R->first == 1 && R->from == 4 && R->scale[5] == 0.2f, "it starts with %d and plays from %d", R->first, R->from);
     for (int i = 0; i < N; i++)
-        OK(fabsf(R->cells[along[i]].w - was[i].w) < 0.6f / FINE, "weight %u is %f, not %f", along[i], R->cells[along[i]].w, was[i].w);
+        OK(full_cell(R->cells[along[i]]).w == was[i].w, "weight %u is %f, not %f", along[i], full_cell(R->cells[along[i]]).w, was[i].w);
     for (size_t i = old; i < R->ncells; i++)
-        OK(!R->cells[i].w && !R->cells[i].a, "the new part knows something already");
+        OK(!R->cells[i].root && !R->cells[i].rate, "the new part knows something already");
     for (int length = 1; length <= longest(R); length++) /* every length has a table of its own */
         for (int other = 1; other < length; other++) {
             const size_t a = R->sets[length].at, b = R->sets[other].at;
@@ -935,6 +935,116 @@ static void check_longer_road(void)
     OK(read_net(file, true) == 1 && R->from == 4, "the old road can't be read any more");
     unlink(file);
     forget_all();
+    memcpy(roads, before, sizeof before);
+}
+
+/* The same for a road's weights, which have 4 bytes with everything. Their sizes are only known to a power of two and
+ * their rates to 10 bits, but on average they must come out right, also when the steps are too small for one of its own. */
+static void check_road_learning(void)
+{
+    enum { TRIES = 40, ERRORS = 5000 };
+    road_t *before[17];
+    memcpy(before, roads, sizeof before);
+    memset(roads, 0, sizeof roads);
+    road_t *R = build_road(10, 4, true);
+    u32 ix[LOOKUPS];
+    chain_look_up(R, 0xFED0123405043201, 4, ix);
+    for (int part = 0; part < 3; part++) {
+        /* With runs of errors of the same sign it learns a little more gently: the last ones count for more, because the
+         * sizes go up in jumps. */
+        const bool runs = part == 2;
+        const float alpha = part ? 0.02f : 0.5f;
+        double size = 0, rate = 0, strong = 0, strong_want = 0, sum = 0, sum_want = 0, jitter = 0;
+        int alone = 0;
+        for (int try = 0; try < TRIES; try++) {
+            double w[LOOKUPS] = {0}, e[LOOKUPS] = {0}, a[LOOKUPS] = {0};
+            u64 z = next_random64(&seed), y = next_random64(&seed);
+            uint32x4_t rnd = {(u32)z | 1, (z >> 32) | 1, (u32)y | 1, (y >> 32) | 1};
+            for (int n = 0; n < ERRORS; n++) {
+                float err = ((next_random64(&seed) >> 32) / 4294967296.0 - (!runs ? 0.45 : n % 1000 < 100 ? 0.1 : 0.5)) * 2;
+                for (int i = 0; i < LOOKUPS; i++) {
+                    w[i] += alpha * err / LOOKUPS * (a[i] ? fabs(e[i]) / a[i] : 1);
+                    e[i] += err;
+                    a[i] += fabs(err);
+                }
+                const float x = chain_sum(R, ix), got = learn_road_board(R->cells, ix, err, alpha, &rnd);
+                OK(fabs(chain_sum(R, ix) - x - got) < 0.05, "says it moved %f, moved %f", got, chain_sum(R, ix) - x);
+            }
+            for (int i = 0; i < LOOKUPS; i++) {
+                bool twice = false; /* some patterns look up the same weight more than once */
+                for (int j = 0; j < LOOKUPS; j++)
+                    twice |= j != i && ix[i] == ix[j];
+                const cell_t c = full_cell(R->cells[ix[i]]);
+                if (twice)
+                    continue;
+                alone++;
+                size += size_of(&c) / a[i] - 1;
+                rate += c.r / 32767.0 - e[i] / a[i];
+                strong += abs(c.r) / 32767.0, strong_want += fabs(e[i] / a[i]);
+                sum += c.w, sum_want += w[i];
+                jitter += (c.w - w[i]) * (c.w - w[i]);
+            }
+            for (int i = 0; i < LOOKUPS; i++)
+                R->cells[ix[i]] = (road_cell_t){0, 0};
+        }
+        OK(alone > 50 * TRIES, "only %d weights that are looked up once", alone / TRIES);
+        OK(fabs(size / alone) < 0.04, "sizes are off by %f on average", size / alone);
+        OK(fabs(rate / alone) < (runs ? 0.015 : 0.002), "learning rates are off by %f on average", rate / alone);
+        OK(fabs(strong / strong_want - 1) < (runs ? 0.1 : 0.03), "it learns %f times as strongly as it should", strong / strong_want);
+        OK(fabs(sum / sum_want - 1) < 0.03, "strength %.2f: the weights reach %f, not %f", alpha, sum, sum_want);
+        /* Rounding by chance is right on average, but it moves every weight a little up and down as well. Nothing pulls
+         * that back quickly, and at a low strength it soon is more than what the weight learns. */
+        if (part == 1)
+            OK(sqrt(jitter / alone) < 0.002, "rounding moves a weight by %f", sqrt(jitter / alone));
+    }
+    /* there and back */
+    for (int i = 0; i < 100000; i++) {
+        const u64 z = next_random64(&seed);
+        const road_cell_t c = {(int16_t)((int)(z & 0xffff) % 65535 - 32767), (u16)((z >> 16 & 0x7ff) | (1 + (z >> 32) % 31) << 11)};
+        const cell_t in_full = full_cell(c);
+        const road_cell_t back = small_cell(in_full);
+        OK(back.root == c.root && back.rate >> 11 == c.rate >> 11 && abs(full_cell(back).r - in_full.r) < 2, "%d %04x becomes %d %04x", c.root, c.rate, back.root, back.rate);
+    }
+    /* Errors that cancel out leave a weight where it is, also one that is far from 0. In equal steps of 1/FINE it crept up
+     * by 0.003 here: adding a weight, what it learns and the chance is one rounding too many for a float. */
+    for (int part = 0; part < 4; part++) {
+        const float from = (part & 1 ? -1 : 1) * (part < 2 ? 0.1f : 0.6f);
+        double moved = 0;
+        for (int try = 0; try < 10; try++) {
+            u64 z = next_random64(&seed), y = next_random64(&seed);
+            uint32x4_t rnd = {(u32)z | 1, (z >> 32) | 1, (u32)y | 1, (y >> 32) | 1};
+            for (int i = 0; i < LOOKUPS; i++)
+                R->cells[ix[i]] = small_cell((cell_t){.w = from, .a = 0x4900, .r = 300}); /* it has learned for long */
+            for (int n = 0; n < 8 * ERRORS; n++) {
+                const float err = (next_random64(&seed) >> 32) / 4294967296.0;
+                learn_road_board(R->cells, ix, err, 0.02f, &rnd);
+                learn_road_board(R->cells, ix, -err, 0.02f, &rnd);
+            }
+            for (int i = 0; i < LOOKUPS; i++)
+                moved += full_cell(R->cells[ix[i]]).w - from, R->cells[ix[i]] = (road_cell_t){0, 0};
+        }
+        OK(fabs(moved / 10 / LOOKUPS) < 0.0008, "errors that cancel out move a weight from %f by %f", from, moved / 10 / LOOKUPS);
+    }
+    OK(!full_cell((road_cell_t){5, 0}).a && !small_cell((cell_t){1, 0, 0}).rate, "a weight that never learned has a rate");
+    memcpy(roads, before, sizeof before);
+}
+
+/* The road that got its first tiles last learns them at a strength of their own. All others learn like the rest. */
+static void check_strengths(void)
+{
+    road_t *before[17];
+    memcpy(before, roads, sizeof before);
+    early_alpha = 0.7f;
+    for (int first = 1; first <= 4; first += 3) { /* the longer road has its first tiles too, or not yet */
+        memset(roads, 0, sizeof roads);
+        nlate = 0;
+        add_late(build_road(10, 1, true));
+        add_late(build_road(11, first, true));
+        OK(strength_for(&late[0], 1, 0.1f) == (first == 1 ? 0.1f : 0.7f), "the shorter road learns its first tile at %.2f", strength_for(&late[0], 1, 0.1f));
+        OK(strength_for(&late[0], 4, 0.1f) == 0.1f && strength_for(&late[1], 4, 0.1f) == 0.1f, "a longer chain learns at another strength than the rest");
+        OK(first > 1 || strength_for(&late[1], 3, 0.1f) == 0.7f, "the longer road learns its first tiles at %.2f", strength_for(&late[1], 3, 0.1f));
+    }
+    nlate = 0;
     memcpy(roads, before, sizeof before);
 }
 
@@ -1008,6 +1118,8 @@ int main(int argc, char **argv)
     PART(the_end);
     PART(roads);
     PART(longer_road);
+    PART(road_learning);
+    PART(strengths);
     PART(progress);
     printf("all good\n");
     return 0;

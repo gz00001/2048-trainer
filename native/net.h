@@ -179,8 +179,6 @@ static void unsqueeze_rate(const unsigned char in[2], cell_t *c)
     int r = in[1] < 128 ? in[1] : in[1] - 256;
     c->r = r * abs(r) * (32767.0f / (127 * 127));
 }
-/* a road's weight in steps of 1/FINE */
-static int16_t in_steps(float w) { return lrintf(fminf(fmaxf(w * FINE, -32767), 32767)); }
 
 /* A block of the general part's weights, with those for the end of a practice game out of `frozen`. In the file they look
  * like any other weight, with next to nothing that they have learned from. */
@@ -195,10 +193,20 @@ static const cell_t *with_frozen(const cell_t *all, size_t at, size_t n, cell_t 
     return room;
 }
 
+/* a weight of this stage that nobody has learned */
+static road_cell_t rest_of(const road_t *R, int w) { return small_cell((cell_t){.w = R->rest[w]}); }
+static const cell_t *in_full(const road_cell_t *all, size_t n, cell_t *room)
+{
+    for (size_t i = 0; i < n; i++)
+        room[i] = full_cell(all[i]);
+    return room;
+}
+
 /* The weights that aren't what they are in a network that knows nothing, and a block with the number ~0 to end them. For
  * a road that is `rest`, which differs from stage to stage. */
-static void put_weights(file_t *f, const cell_t *all, size_t count, const road_t *R)
+static void put_weights(file_t *f, const road_t *R)
 {
+    const size_t count = R ? R->ncells : ncells;
     const int size = R ? 2 : 4;
     size_t next = R ? 0 : count; /* where the next stage starts */
     int rest = 0;
@@ -206,12 +214,12 @@ static void put_weights(file_t *f, const cell_t *all, size_t count, const road_t
     for (size_t at = 0; at < count && !f->failed; at += BLOCK) {
         u64 which[BLOCK / 64] = {0}, any = 0;
         size_t n = count - at < BLOCK ? count - at : BLOCK;
-        const cell_t *now = R ? &all[at] : with_frozen(all, at, n, room);
+        const cell_t *now = R ? in_full(&R->cells[at], n, room) : with_frozen(cells, at, n, room);
         for (size_t i = 0; i < n; i++) {
             const cell_t *c = &now[i];
             if (at + i == next) {
                 const int w = stage_of(R, next);
-                rest = in_steps(R->rest[w]);
+                rest = in_steps(full_cell(rest_of(R, w)).w);
                 next += stage_cells(R, w);
             }
             if (R ? c->r != 0 || in_steps(c->w) != rest : c->a != 0)
@@ -236,9 +244,10 @@ static void put_weights(file_t *f, const cell_t *all, size_t count, const road_t
 }
 /* To cells, or to a road's weights without how they learn. Of the general part's for boards with a 16384 or more, the
  * trainer only keeps those for the end of a practice game, frozen, and the player none (engine.h). */
-static bool get_weights(file_t *f, cell_t *to, int16_t *weights, size_t count, bool road)
+static bool get_weights(file_t *f, road_t *R)
 {
-    const int size = road ? 2 : 4;
+    const size_t count = R ? R->ncells : ncells;
+    const int size = R ? 2 : 4;
     for (;;) {
         u32 block;
         u64 which[BLOCK / 64];
@@ -256,7 +265,7 @@ static bool get_weights(file_t *f, cell_t *to, int16_t *weights, size_t count, b
                 continue;
             if (at >= count || !get(f, in, size + 2))
                 return false;
-            if (!road && at >= (at < sets[0].at ? end_set()->small : end_set()->at)) {
+            if (!R && at >= (at < sets[0].at ? end_set()->small : end_set()->at)) {
                 float w;
                 memcpy(&w, in, 4);
                 if (frozen && is_frozen(at)) {
@@ -266,15 +275,18 @@ static bool get_weights(file_t *f, cell_t *to, int16_t *weights, size_t count, b
                 continue;
             }
             memcpy(&steps, in, 2);
-            if (weights) {
-                weights[at] = steps;
+            if (R && R->weights) {
+                R->weights[at] = steps;
                 continue;
             }
-            if (road)
-                to[at].w = steps * (1.0f / FINE);
+            cell_t c = {.w = steps * (1.0f / FINE)};
+            if (!R)
+                memcpy(&c.w, in, 4);
+            unsqueeze_rate(in + size, &c);
+            if (R)
+                R->cells[at] = small_cell(c);
             else
-                memcpy(&to[at].w, in, 4);
-            unsqueeze_rate(in + size, &to[at]);
+                cells[at] = c;
         }
     }
 }
@@ -284,7 +296,7 @@ static void put_road(file_t *f, const road_t *R)
     memcpy(h.scale, R->scale, sizeof h.scale);
     memcpy(h.rest, R->rest, sizeof h.rest);
     put(f, &h, sizeof h);
-    put_weights(f, R->cells, R->ncells, R);
+    put_weights(f, R);
 }
 static bool get_road(file_t *f, bool to_learn)
 {
@@ -303,11 +315,11 @@ static bool get_road(file_t *f, bool to_learn)
         const size_t end = S->at + stage_cells(R, w);
         for (size_t i = S->at; i < end && R->rest[w] != 0; i++)
             if (R->cells)
-                R->cells[i].w = R->rest[w];
+                R->cells[i] = rest_of(R, w);
             else
                 R->weights[i] = in_steps(R->rest[w]);
     }
-    return get_weights(f, R->cells, R->weights, R->ncells, true);
+    return get_weights(f, R);
 }
 
 static inline bool write_net(const char *path, u64 *size)
@@ -323,7 +335,7 @@ static inline bool write_net(const char *path, u64 *size)
             h.from[i] = sets[i].from;
         put(&f, &h, sizeof h);
         put(&f, tests, tests_made * sizeof *tests);
-        put_weights(&f, cells, ncells, NULL);
+        put_weights(&f, NULL);
         for (int goal = 0; goal <= 16; goal++)
             started += roads[goal] && roads[goal]->from < CHAINS;
         put(&f, &started, sizeof started);
@@ -392,7 +404,7 @@ static inline int read_net(const char *path, bool to_learn)
     ok = ok && get(&f, &h, sizeof h) && (h.magic == MAGIC || h.magic == MAGIC_OLD) && h.nsets == nsets && h.ncells == ncells && h.tests >= 0 && h.tests <= KEEP_TESTS;
     for (int i = 0; ok && i < nsets; i++)
         ok = h.from[i] == sets[i].from;
-    ok = ok && get(&f, tests, h.tests * sizeof *tests) && get_weights(&f, cells, NULL, ncells, false);
+    ok = ok && get(&f, tests, h.tests * sizeof *tests) && get_weights(&f, NULL);
     ok = ok && (h.magic == MAGIC_OLD || get(&f, &more, sizeof more));
     while (ok && more--)
         ok = get_road(&f, to_learn);

@@ -41,7 +41,7 @@ static late_t late[MAX_ROADS];
 static int nlate;
 static double head_start = 5; /* how many million moves a stage makes before the one in front of it starts */
 /* The early lengths of the chain came later than the others and take the longest games, so they get this many times the
- * practice, and learn at a strength of their own. */
+ * practice. */
 #define EARLY_SHARE 4
 static float early_alpha = 1;
 
@@ -180,7 +180,7 @@ static void learn_road(const road_t *R, const u64 *boards, int length, int n, fl
         float x = chain_sum(R, ring[t & 3]), v = as_part(x), slope = v * (1 - v);
         /* How far x has to move for the chance to move by the error. Depends on nothing but x, or the chances would
          * come out too high or too low. */
-        x += learn_board(R->cells, ring[t & 3], (target - v) / (slope > 0.05f ? slope : 0.05f), alpha, &rnd);
+        x += learn_road_board(R->cells, ring[t & 3], (target - v) / (slope > 0.05f ? slope : 0.05f), alpha, &rnd);
         target = (1 - lambda) * as_part(x) + lambda * target;
     }
 }
@@ -284,6 +284,16 @@ static int play_on(late_t *L, u64 *rng)
     return n;
 }
 
+/* How strongly this stage learns when the rest of the network learns at `alpha`. The first tiles of the last road that has
+ * them came last, and have a strength of their own. Those of the roads before it learn like the rest: at full strength
+ * they kept falling back every few hours, two or three stages at once. */
+static float strength_for(const late_t *L, int w, float alpha)
+{
+    const late_t *newest = NULL;
+    for (const late_t *l = late; l < late + nlate; l++)
+        newest = l->net->first < EARLY ? l : newest;
+    return w < EARLY && L == newest ? early_alpha : alpha;
+}
 /* One practice game, and learning from it. Returns how many moves it had, 0 if there is nothing to practise yet. */
 static int practise_late(u64 *boards, float alpha, float lambda, u64 *rng)
 {
@@ -305,7 +315,7 @@ static int practise_late(u64 *boards, float alpha, float lambda, u64 *rng)
     else {
         const float scale = pick.L->net->scale[pick.w], end = play_stage(pick.L, pick.w, false, boards, &n, rng);
         /* as a part of the scale the stage behind it has, or of 1 for a table's chance */
-        learn_road(pick.L->net, boards, pick.w, n, end < scale ? end / scale : 1, pick.w < EARLY ? early_alpha : alpha, lambda, rng);
+        learn_road(pick.L->net, boards, pick.w, n, end < scale ? end / scale : 1, strength_for(pick.L, pick.w, alpha), lambda, rng);
     }
     atomic_fetch_add_explicit(&pick.L->spent[pick.w], n + 1, memory_order_relaxed);
     return n + 1;
@@ -316,7 +326,8 @@ static int practise_late(u64 *boards, float alpha, float lambda, u64 *rng)
  * tiles on the board are already worth, add up to the points it expects for the whole game. That says how good a board
  * is too, and its best move is the one that the rest of the network makes. So the stage gets those weights, for the
  * board as the rest would see it, and games of the rest show which chance goes with how many points:
- * x = slope * points + start. */
+ * x = slope * points + start. Until then its weights hold points, up to 131072 of them. */
+#define STEP (MOST / 131072.0f)
 static late_t *starting;
 static int stage;
 static atomic_uint next_block;
@@ -394,8 +405,8 @@ static void *start_weights(void *arg)
                     if (digit[k] && digit[k] < (int)S->base - (stage < 3 ? stage : 3))
                         sum += (digit[k] - 1) * (float)(1 << digit[k]) / 4;
             u32 bits;
-            memcpy(&bits, &seen, 4);
-            R->cells[i] = (cell_t){.w = sum, .a = bits >> 16};
+            memcpy(&bits, &(float){seen * STEP}, 4);
+            R->cells[i] = small_cell((cell_t){.w = sum * STEP, .a = bits >> 16});
         }
     return arg;
 }
@@ -429,12 +440,13 @@ static void *points_to_chances(void *arg)
     const u32 end = S->at + S->tab * LARGE + S->small_tab * SMALL;
     for (u32 from_; (from_ = S->at + atomic_fetch_add(&next_block, 1) * BLOCK_OF) < end;)
         for (u32 i = from_; i < end && i < from_ + BLOCK_OF; i++) {
-            u32 bits = (u32)R->cells[i].a << 16;
+            const cell_t c = full_cell(R->cells[i]);
+            u32 bits = (u32)c.a << 16;
             float seen;
             memcpy(&seen, &bits, 4);
             seen = 0.1f + seen * slope * TRUST;
             memcpy(&bits, &seen, 4);
-            R->cells[i] = (cell_t){.w = R->cells[i].w * slope + offset / LOOKUPS, .a = bits >> 16};
+            R->cells[i] = small_cell((cell_t){.w = c.w * slope + offset / LOOKUPS, .a = bits >> 16});
         }
     return arg;
 }
