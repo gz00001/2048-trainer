@@ -131,19 +131,20 @@ static bool feed(late_t *L, u64 real, int *length, u64 *rng)
         atomic_fetch_add_explicit(&L->exact, 1, memory_order_relaxed);
     return top == start && (!L->only_from_roads || now >= (R->from < EARLY ? R->from : EARLY));
 }
-/* On the way to L's road a shorter one plays: it can practise from there, with the tiles that it sees. */
+/* On the way to L's road a shorter one plays: it can practise from there, with the tiles that it sees. But not its first
+ * stages: with boards from there two of the three of the road to a 32768 were soon worse (see README.md). */
 static void feed_shorter(const late_t *L, u64 real, int length[MAX_ROADS], u64 *rng)
 {
     uint8_t cells16[16];
     u64 b, seen = 0;
-    int l;
+    int l = 0;
     for (int k = 0; k < 16; k++)
         cells16[k] = real >> 4 * k & 15;
     const road_t *R = road_of(cells16, &b, &l);
     for (int k = 0; k < 16; k++)
         seen |= (u64)cells16[k] << 4 * k;
     for (late_t *S = late; S < L; S++)
-        if (S->net == R)
+        if (S->net == R && l >= EARLY)
             feed(S, seen, &length[S - late], rng);
         else
             length[S - late] = 0;

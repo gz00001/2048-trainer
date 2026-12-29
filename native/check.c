@@ -1119,25 +1119,27 @@ static void check_new_part(void)
         practise_late(boards, 0.1f, 0.5f, &seed);
     OK(late[0].spent[3] > spent, "it doesn't practise");
     OK(!ready_to_start(), "the next part starts before this one plays");
-    /* from the second tile on a game is no practice for the shorter roads */
+    /* a game on the way to a longer road is practice for a shorter one from EARLY tiles on, and only until it has the
+     * second tile of its own road */
+    static const u64 GAMES[] = {0x000000000000008AULL, 0x000000000000678AULL, 0x000000000000679AULL}; /* the shorter one sees 2, 4 and 4 */
     memset(late, 0, sizeof late);
     nlate = 0;
     memset(roads, 0, sizeof roads);
     build_road(10, 1, true)->from = 1;
     add_late(roads[10]);
     R = build_road(11, 1, true);
-    R->from = 4;
+    R->from = 5;
     add_late(R);
     late[1].only_from_roads = true;
-    for (int second = 0; second < 2; second++) {
-        const u32 was = late[0].pooled[1] + late[0].pooled[2];
-        late[1].pooled[0] = 0;
+    for (int k = 0; k < 3; k++) {
+        late[1].pooled[0] = late[0].pooled[4] = 0;
         for (int i = 0; i < 50; i++)
-            add_to_pool(&late[1], 0, spawn_fast(second ? 0x000000000000009AULL : 0x000000000000008AULL, &seed), &seed);
+            add_to_pool(&late[1], 0, spawn_fast(GAMES[k], &seed), &seed);
         for (int i = 0; i < 50; i++)
             play_on(&late[1], &seed);
-        const u32 more = late[0].pooled[1] + late[0].pooled[2] - was;
-        OK(second ? !more : more > 0, "a shorter road got %u boards from games with %d in place", more, second + 1);
+        for (int w = 1; w < EARLY; w++)
+            OK(!late[0].pooled[w], "a shorter road got %u boards with %d in place from games on the way to a longer one", late[0].pooled[w], w);
+        OK(k == 0 || !late[0].pooled[4] == (k == 2), "a shorter road got %u boards with 4 in place from game %d", late[0].pooled[4], k);
     }
     memset(late, 0, sizeof late);
     nlate = 0;
