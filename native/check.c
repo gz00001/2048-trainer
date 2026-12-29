@@ -1048,6 +1048,87 @@ static void check_strengths(void)
     memcpy(roads, before, sizeof before);
 }
 
+/* A road learns from boards of real games, also from those right after the tile that it starts with was made, when the
+ * chain is short again. And a game is only on the road once it is where the road plays. */
+static void check_boards_for_roads(void)
+{
+    /* 512 256 128 64 and a second 512; the 1024 they make; then with a new 512, 256 and 128 */
+    static const u64 GAME[] = {0x0000000000126789ULL | 9ULL << 24, 0x000000000012678AULL, 0x000000000012679AULL, 0x000000000012589AULL, 0x000000000012789AULL};
+    static const int LENGTH[] = {0, 1, 2, 3, 4};
+    road_t *before[17];
+    memcpy(before, roads, sizeof before);
+    for (int from = 1; from <= 4; from++) {
+        memset(roads, 0, sizeof roads);
+        memset(late, 0, sizeof late);
+        nlate = 0;
+        road_t *R = build_road(11, 1, true);
+        R->from = from;
+        add_late(R);
+        int length = 0;
+        for (int i = 0; i < 5; i++) {
+            u32 was[CHAINS + 1];
+            for (int w = 0; w <= CHAINS; w++)
+                was[w] = late[0].pooled[w];
+            const bool there = feed(&late[0], GAME[i], &length, &seed);
+            if (!i)
+                continue;
+            for (int w = 1; w <= CHAINS; w++)
+                OK(late[0].pooled[w] - was[w] == (w == LENGTH[i]), "%d in place, and %u boards for %d", LENGTH[i], late[0].pooled[w] - was[w], w);
+            OK(there == (LENGTH[i] >= from), "with %d in place a game is %son the road that plays from %d", LENGTH[i], there ? "" : "not ", from);
+        }
+    }
+    nlate = 0;
+    memcpy(roads, before, sizeof before);
+}
+
+/* The first lengths of a road start when others already play those boards, and mostly better than a part that has only
+ * just begun. So it has to learn without playing at first. */
+static void check_new_part(void)
+{
+    static u64 boards[STAGE_MOVES];
+    char report[300];
+    road_t *before[17];
+    memcpy(before, roads, sizeof before);
+    memset(roads, 0, sizeof roads);
+    memset(late, 0, sizeof late);
+    nlate = 0;
+    head_start = 0.01;
+    road_t *R = build_road(11, 1, true);
+    R->from = 4;
+    R->scale[3] = 0.0001f; /* from another time */
+    add_late(R);
+    for (int i = 0; i < 300; i++)
+        add_to_pool(&late[0], 3, spawn_fast(0x00000000000089AULL, &seed), &seed);
+    late[0].spent[4] = 1000000;
+    OK(ready_to_start() == &late[0], "it can't start");
+    start_stage(&late[0], 2, report, sizeof report);
+    OK(R->from == 4, "it plays with %d in place as soon as it starts", R->from);
+    OK(R->scale[3] > 0.001f, "its scale is %f, from the time before", R->scale[3]);
+    const long spent = late[0].spent[3];
+    for (int i = 0; i < 200; i++)
+        practise_late(boards, 0.1f, 0.5f, &seed);
+    OK(late[0].spent[3] > spent, "it doesn't practise");
+    OK(!ready_to_start(), "the next part starts before this one plays");
+    for (int i = 0; i < 300; i++)
+        add_to_pool(&late[0], 2, spawn_fast(0x00000000000008AULL, &seed), &seed);
+    late[0].spent[3] = 1000000;
+    for (int good = 0; good < 2; good++) { /* first its games end worse than those of the others, then better */
+        late[0].tried[0] = late[0].tried[1] = 0;
+        late[0].gained[0] = late[0].gained[1] = 0;
+        OK(!ready_to_play(), "it is judged by no games at all");
+        late[0].tried[0] = TRIAL_GAMES;
+        late[0].tried[1] = 2 * TRIAL_GAMES;
+        late[0].gained[0] = TRIAL_GAMES * 500000000L;
+        late[0].gained[1] = 2 * TRIAL_GAMES * (good ? 510000000L : 490000000L);
+        OK(ready_to_play() == &late[0], "it has played enough");
+        OK(end_trial(&late[0], report, sizeof report) == good && R->from == (good ? 3 : 4), "%s, and it plays from %d", report, R->from);
+        OK(ready_to_start() == (good ? &late[0] : NULL), "the next part %s", good ? "doesn't start" : "starts before this one plays");
+    }
+    nlate = 0;
+    head_start = 5;
+    memcpy(roads, before, sizeof before);
+}
+
 /* playing and learning for a while must make it better at the game */
 static void check_progress(void)
 {
@@ -1120,6 +1201,8 @@ int main(int argc, char **argv)
     PART(longer_road);
     PART(road_learning);
     PART(strengths);
+    PART(boards_for_roads);
+    PART(new_part);
     PART(progress);
     printf("all good\n");
     return 0;

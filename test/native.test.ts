@@ -76,10 +76,12 @@ test("the last part of the network starts by itself, learns and is in the same f
   assert.doesNotMatch(t.said(), /starts to learn/);
   assert.ok(chances(t.said(), 1024)[0]! > 50 && chances(t.said(), 2048)[0]! > 40, "it knows what it had learned");
   assert.equal(await t.stop(), 0);
-  // the road to a 2048 gets longer: from its first tile, the 1024. Its new lengths start one after the other, and the rest stays
+  // The road to a 2048 gets longer: from its first tile, the 1024. The rest stays, and its new lengths start one after the
+  // other. Each only learns at first, and the next one waits until it plays, which is when it does as well as the others.
   t = start("10,11:1");
-  await until("the new lengths", () => /road to a 2048 starts to learn with 1 tile/.test(t.said()), 60_000);
-  assert.deepEqual([...t.said().matchAll(/road to a (\d+) starts to learn with (\d)/g)].map((m) => `${m[1]}:${m[2]}`), ["2048:3", "2048:2", "2048:1"]);
+  await until("the new lengths", () => /road to a 2048 now plays with 1 tile/.test(t.said()), 240_000);
+  assert.deepEqual([...t.said().matchAll(/road to a 2048 (starts to learn|now plays) with (\d)/g)].map((m) => `${m[1]} ${m[2]}`), [3, 2, 1].flatMap((n) => [`starts to learn ${n}`, `now plays ${n}`]));
+  for (const m of t.said().matchAll(/now plays with [^:]*: a game is worth ([\d.]+)% with it, ([\d.]+)% without/g)) assert.ok(Number(m[1]) >= Number(m[2]), m[0]);
   // new lengths still play badly, but the player gets as far with them as the trainer
   await until("a saved round with all of them", () => {
     if (!/the road to a 2048: [\d.]+% get there, from one tile to the next( \d+%){5}[^\n]*\n(saved everything[^\n]*\n)$/.test(t.said())) return false;

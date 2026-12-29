@@ -526,6 +526,13 @@ static void keep_at(const char *name, int what)
             say("%s", report);
             mode = name;
         }
+        next = test ? NULL : ready_to_play();
+        if (next && working) {
+            char report[200];
+            HALT();
+            end_trial(next, report, sizeof report);
+            say("%s", report);
+        }
         if (exists(save_file)) {
             HALT();
             unlink(save_file);
