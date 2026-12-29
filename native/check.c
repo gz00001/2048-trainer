@@ -1048,8 +1048,9 @@ static void check_strengths(void)
     memcpy(roads, before, sizeof before);
 }
 
-/* A road learns from boards of real games, also from those right after the tile that it starts with was made, when the
- * chain is short again. And a game is only on the road once it is where the road plays. */
+/* A road learns from boards of real games. Whole games never make the tile that the last road starts with. So it needs the
+ * boards right after that, when the chain is short again, and a game is only on that road once it is where the road plays.
+ * The other roads have those boards from whole games, and what they practise on stays as it was. */
 static void check_boards_for_roads(void)
 {
     /* 512 256 128 64 and a second 512; the 1024 they make; then with a new 512, 256 and 128 */
@@ -1057,13 +1058,16 @@ static void check_boards_for_roads(void)
     static const int LENGTH[] = {0, 1, 2, 3, 4};
     road_t *before[17];
     memcpy(before, roads, sizeof before);
-    for (int from = 1; from <= 4; from++) {
+    for (int from = 0; from <= 4; from++) {
+        const bool last = from; /* 0: a road that whole games get to, and that plays from the first tile on */
         memset(roads, 0, sizeof roads);
         memset(late, 0, sizeof late);
         nlate = 0;
         road_t *R = build_road(11, 1, true);
-        R->from = from;
+        R->from = last ? from : 1;
         add_late(R);
+        OK(!late[0].only_from_roads, "whole games make a 1024");
+        late[0].only_from_roads = last;
         int length = 0;
         for (int i = 0; i < 5; i++) {
             u32 was[CHAINS + 1];
@@ -1073,9 +1077,15 @@ static void check_boards_for_roads(void)
             if (!i)
                 continue;
             for (int w = 1; w <= CHAINS; w++)
-                OK(late[0].pooled[w] - was[w] == (w == LENGTH[i]), "%d in place, and %u boards for %d", LENGTH[i], late[0].pooled[w] - was[w], w);
-            OK(there == (LENGTH[i] >= from), "with %d in place a game is %son the road that plays from %d", LENGTH[i], there ? "" : "not ", from);
+                OK(late[0].pooled[w] - was[w] == (w == LENGTH[i] && (last || w > 1)), "%d in place, and %u boards for %d", LENGTH[i], late[0].pooled[w] - was[w], w);
+            OK(there == (LENGTH[i] >= (last ? from : 2)), "with %d in place a game is %son the road that plays from %d", LENGTH[i], there ? "" : "not ", from);
         }
+    }
+    for (int goal = 14; goal <= 16; goal++) {
+        memset(roads, 0, sizeof roads);
+        nlate = 0;
+        add_late(build_road(goal, 1, true));
+        OK(late[0].only_from_roads == (goal == 16), "the road to a %d gets the wrong boards", 1 << goal);
     }
     nlate = 0;
     memcpy(roads, before, sizeof before);
@@ -1109,6 +1119,36 @@ static void check_new_part(void)
         practise_late(boards, 0.1f, 0.5f, &seed);
     OK(late[0].spent[3] > spent, "it doesn't practise");
     OK(!ready_to_start(), "the next part starts before this one plays");
+    /* from the second tile on a game is no practice for the shorter roads */
+    memset(late, 0, sizeof late);
+    nlate = 0;
+    memset(roads, 0, sizeof roads);
+    build_road(10, 1, true)->from = 1;
+    add_late(roads[10]);
+    R = build_road(11, 1, true);
+    R->from = 4;
+    add_late(R);
+    late[1].only_from_roads = true;
+    for (int second = 0; second < 2; second++) {
+        const u32 was = late[0].pooled[1] + late[0].pooled[2];
+        late[1].pooled[0] = 0;
+        for (int i = 0; i < 50; i++)
+            add_to_pool(&late[1], 0, spawn_fast(second ? 0x000000000000009AULL : 0x000000000000008AULL, &seed), &seed);
+        for (int i = 0; i < 50; i++)
+            play_on(&late[1], &seed);
+        const u32 more = late[0].pooled[1] + late[0].pooled[2] - was;
+        OK(second ? !more : more > 0, "a shorter road got %u boards from games with %d in place", more, second + 1);
+    }
+    memset(late, 0, sizeof late);
+    nlate = 0;
+    memset(roads, 0, sizeof roads);
+    R = build_road(11, 1, true);
+    R->from = 4;
+    add_late(R);
+    for (int i = 0; i < 300; i++)
+        add_to_pool(&late[0], 3, spawn_fast(0x00000000000089AULL, &seed), &seed);
+    late[0].spent[4] = 1000000;
+    start_stage(&late[0], 2, report, sizeof report);
     for (int i = 0; i < 300; i++)
         add_to_pool(&late[0], 2, spawn_fast(0x00000000000008AULL, &seed), &seed);
     late[0].spent[3] = 1000000;

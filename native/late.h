@@ -43,6 +43,11 @@ typedef struct {
     /* since the last report: games that started, those that got further, and what their ends were worth, added up, in
      * billionths. And how good the boards were that the stage left behind: the root of the chance */
     _Atomic long started[CHAINS + 1], further[CHAINS + 1], worth[CHAINS + 1], parts[CHAINS + 1][PARTS + 1];
+    /* Whole games end before they make the tile that it starts with (END_AT), so all its boards come from the road before
+     * it. Those have to count from the first tile on. For the road to a 32768, whole games bring such boards. When it got
+     * them from the road before as well, its first three stages were soon much worse: a 32768 in 32% of the games with a
+     * 16384, not 41%, after an hour. Why isn't known. */
+    bool only_from_roads;
     int trial; /* the stage that is on trial, right before those that play, or 0 */
     /* its games since the last look, played by the others (0) and by itself (1), and what their ends were worth */
     _Atomic long tried[2], gained[2];
@@ -69,6 +74,7 @@ static void add_late(road_t *R)
 {
     late_t *L = &late[nlate++];
     L->net = R;
+    L->only_from_roads = R->goal - 1 > END_AT;
     for (int w = 0; w <= longest(R); w++) {
         L->pool[w] = calloc(POOL, sizeof(u64));
         if (w >= R->first)
@@ -100,12 +106,12 @@ static int on_road(const road_t *R, u64 real, u64 *b, bool *pair)
 
 /* A board of a real game: if its chain has just got longer, practice can start there. Until the road is learning, boards
  * with a smaller largest tile do too, as if it was the one that the road starts with. `length` is that of the last time
- * and the largest tile then, because a larger one starts a new chain, and 0 at the start of a game. Returns if the game
- * has got to where this road plays. */
+ * and the largest tile then, and 0 at the start of a game. Returns if the game is on this road now, which for one that is
+ * only_from_roads means where it plays. */
 static bool feed(late_t *L, u64 real, int *length, u64 *rng)
 {
     const road_t *R = L->net;
-    const int start = R->goal - 1, top = max_tile(real), before = *length >> 8 == top ? *length & 255 : 0;
+    const int start = R->goal - 1, top = max_tile(real), before = *length >> 8 == top || !L->only_from_roads ? *length & 255 : 0;
     u64 b, as_start = 0;
     bool pair;
     const int now = on_road(R, real, &b, &pair);
@@ -123,7 +129,7 @@ static bool feed(late_t *L, u64 real, int *length, u64 *rng)
     add_to_pool(L, now, as_start, rng);
     if (top == start)
         atomic_fetch_add_explicit(&L->exact, 1, memory_order_relaxed);
-    return top == start && now >= (R->from < EARLY ? R->from : EARLY);
+    return top == start && (!L->only_from_roads || now >= (R->from < EARLY ? R->from : EARLY));
 }
 /* On the way to L's road a shorter one plays: it can practise from there, with the tiles that it sees. */
 static void feed_shorter(const late_t *L, u64 real, int length[MAX_ROADS], u64 *rng)
@@ -284,14 +290,15 @@ static int play_on(late_t *L, u64 *rng)
 {
     u64 b = from_pool(L, 0, rng), after[4];
     int n = 0, length = 0, shorter[MAX_ROADS] = {0}, reward[4], d;
-    bool there = false;
+    bool there = false, second = false; /* it has the second tile of this road */
     while (b && !there && n < STAGE_MOVES && (d = whole_move(b, after, reward)) >= 0) {
         n++;
         if (reward[d] >= 1 << L->net->goal)
             break;
         b = spawn_fast(after[d], rng);
         there = feed(L, b, &length, rng);
-        if (!there)
+        second |= max_tile(b) == L->net->goal - 1 && (length & 255) > 1;
+        if (!there && !second)
             feed_shorter(L, b, shorter, rng);
     }
     atomic_fetch_add_explicit(&L->started[0], 1, memory_order_relaxed);
