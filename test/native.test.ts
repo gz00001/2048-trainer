@@ -1,7 +1,7 @@
 // The trainer in C (native/). It needs a 64-bit Arm computer with Linux and gcc, such as a Raspberry Pi 5.
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn as spawnChild, spawnSync, type ChildProcess } from "node:child_process";
 import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -14,6 +14,18 @@ const opts = { skip: can ? false : "needs 64-bit Arm, Linux and gcc" };
 
 const work = can ? mkdtempSync(join(existsSync("/dev/shm") ? "/dev/shm" : tmpdir(), "native-")) : "";
 process.on("exit", () => work && rmSync(work, { recursive: true, force: true }));
+
+// a test that fails must not leave its trainer running: the run would never end
+const running = new Set<ChildProcess>();
+afterEach(() => {
+  for (const p of running) p.kill("SIGKILL");
+  running.clear();
+});
+function spawn(...args: [string, string[]]) {
+  const p = spawnChild(...args);
+  running.add(p);
+  return p;
+}
 
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 async function until(what: string, ready: () => boolean, ms = 20_000) {
@@ -258,7 +270,9 @@ test("from a given round on the trainer learns more gently, also after a restart
   }
 });
 
-test("the trainer waits while the processor is too hot", opts, async () => {
+// virtual machines, GitHub's runners among them, have no temperature to read
+const sensor = existsSync("/sys/class/thermal/thermal_zone0/temp");
+test("the trainer waits while the processor is too hot", { skip: opts.skip || (!sensor && "needs a processor temperature sensor") }, async () => {
   const program = build("train"), statusFile = join(work, "hot.json");
   const p = spawn(program, ["--dir", join(work, "hot"), "--status", statusFile, "--threads", "1", "--test-games", "1000000", "--max-temp", "1"]);
   const ended = new Promise((done) => p.on("exit", done));
