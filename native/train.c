@@ -19,7 +19,7 @@
  *               at full strength it keeps overshooting: --settle 0 leaves that out
  * --steps       ROUND:STRENGTH,... from this round on it learns with this part of --alpha, for good: 400:0.1,1800:0.03.
  *               Without it, going back to full strength after a save undoes what the gentle rounds had won
- * --early-steps the same for the first three lengths of a road, if it has them: they came later, and have more to learn
+ * --early-steps the same for the first three lengths of the last road that has them: they came last, and have more to learn
  *
  * It plays practice games against itself and learns from each one: whole games, and for the last part of the network the
  * way to a 16384, a 32768 and a 65536 in pieces (late.h). After every round it plays the same whole games as a test, without
@@ -88,7 +88,7 @@ typedef struct {
     int n;
 } steps_t;
 static steps_t steps, early_steps;
-static int goals[MAX_ROADS] = {14, 15, 16}, firsts[MAX_ROADS] = {EARLY, 1, EARLY}, ngoals = 3;
+static int goals[MAX_ROADS] = {14, 15, 16}, firsts[MAX_ROADS] = {EARLY, 1, 1}, ngoals = 3;
 
 static worker_t *workers;
 static int64_t started_at, last_save;
@@ -526,6 +526,13 @@ static void keep_at(const char *name, int what)
             say("%s", report);
             mode = name;
         }
+        next = test ? NULL : ready_to_play();
+        if (next && working) {
+            char report[200];
+            HALT();
+            end_trial(next, report, sizeof report);
+            say("%s", report);
+        }
         if (exists(save_file)) {
             HALT();
             unlink(save_file);
@@ -722,9 +729,9 @@ int main(int argc, char **argv)
         else if (!strcmp(k, "--late")) late_part = atof(v);
         else if (!strcmp(k, "--tables")) gigabytes = atof(v);
         else if (!strcmp(k, "--head-start")) head_start = atof(v);
-        else if (!strcmp(k, "--roads")) { /* to other tiles, for the tests: 10 is a 1024. 14,15:1,16 is what it does without */
+        else if (!strcmp(k, "--roads")) { /* to other tiles, for the tests: 10 is a 1024. 14,15:1,16:1 is what it does without */
             if (!read_roads(v)) {
-                fprintf(stderr, "wrong --roads %s: it goes like 14,15:1,16\n", v);
+                fprintf(stderr, "wrong --roads %s: it goes like 14,15:1,16:1\n", v);
                 return 2;
             }
         }

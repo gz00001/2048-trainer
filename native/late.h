@@ -12,6 +12,12 @@
  * help (road_of in chain.h), and then it practises from those boards too.
  *
  * A road starts by itself once there are enough boards for it, and with what the rest of the network knows by then.
+ *
+ * Its first stages (shorter than EARLY) come last, and until then a shorter road plays their boards, much better than the
+ * rest of the network would. So such a stage is on trial at first: it learns from games that the others play, then from
+ * its own as well, and plays for the whole network only once its games end at least as well as theirs. Without that, those on the
+ * road to a 65536 began where 3 games in 100 got further, and soon none did: with nothing but lost games to learn from
+ * there is no way back.
  */
 #ifndef LATE_H
 #define LATE_H
@@ -24,6 +30,7 @@
 #define MAX_ROADS 3
 #define ENOUGH 500 /* boards that a road starts with */
 #define PARTS 200
+#define TRIAL_GAMES 2000 /* games of each kind, to tell if a stage on trial plays well enough */
 
 typedef struct {
     road_t *net;
@@ -36,12 +43,20 @@ typedef struct {
     /* since the last report: games that started, those that got further, and what their ends were worth, added up, in
      * billionths. And how good the boards were that the stage left behind: the root of the chance */
     _Atomic long started[CHAINS + 1], further[CHAINS + 1], worth[CHAINS + 1], parts[CHAINS + 1][PARTS + 1];
+    /* Whole games end before they make the tile that it starts with (END_AT), so all its boards come from the road before
+     * it. Those have to count from the first tile on. For the road to a 32768, whole games bring such boards. When it got
+     * them from the road before as well, its first three stages were soon much worse: a 32768 in 32% of the games with a
+     * 16384, not 41%, after an hour. Why isn't known. */
+    bool only_from_roads;
+    int trial; /* the stage that is on trial, right before those that play, or 0 */
+    /* its games since the last look, played by the others (0) and by itself (1), and what their ends were worth */
+    _Atomic long tried[2], gained[2];
 } late_t;
 static late_t late[MAX_ROADS];
 static int nlate;
 static double head_start = 5; /* how many million moves a stage makes before the one in front of it starts */
 /* The early lengths of the chain came later than the others and take the longest games, so they get this many times the
- * practice, and learn at a strength of their own. */
+ * practice. */
 #define EARLY_SHARE 4
 static float early_alpha = 1;
 
@@ -52,11 +67,14 @@ static double late_clock(void)
     return t.tv_sec + t.tv_nsec * 1e-9;
 }
 
+static int learns_from(const late_t *L) { return L->trial ? L->trial : L->net->from; }
+
 /* after build_road() and read_net() */
 static void add_late(road_t *R)
 {
     late_t *L = &late[nlate++];
     L->net = R;
+    L->only_from_roads = R->goal - 1 > END_AT;
     for (int w = 0; w <= longest(R); w++) {
         L->pool[w] = calloc(POOL, sizeof(u64));
         if (w >= R->first)
@@ -87,16 +105,18 @@ static int on_road(const road_t *R, u64 real, u64 *b, bool *pair)
 }
 
 /* A board of a real game: if its chain has just got longer, practice can start there. Until the road is learning, boards
- * with a smaller largest tile do too, as if it was the one that the road starts with. `length` is that of the last time,
- * and 0 at the start of a game. Returns if the game is on this road now. */
+ * with a smaller largest tile do too, as if it was the one that the road starts with. `length` is that of the last time
+ * and the largest tile then, and 0 at the start of a game. Returns if the game is on this road now, which for one that is
+ * only_from_roads means where it plays. */
 static bool feed(late_t *L, u64 real, int *length, u64 *rng)
 {
     const road_t *R = L->net;
-    const int before = *length, start = R->goal - 1, top = max_tile(real);
+    const int start = R->goal - 1, top = max_tile(real), before = *length >> 8 == top || !L->only_from_roads ? *length & 255 : 0;
     u64 b, as_start = 0;
     bool pair;
-    *length = on_road(R, real, &b, &pair);
-    if (pair || *length < R->first || *length <= before)
+    const int now = on_road(R, real, &b, &pair);
+    *length = top << 8 | now;
+    if (pair || now < R->first || now <= before)
         return false;
     /* a game with a much smaller tile hasn't had the time to put its chain in order, and one with a larger tile is past
      * this road */
@@ -104,12 +124,12 @@ static bool feed(late_t *L, u64 real, int *length, u64 *rng)
         return false;
     for (int k = 0; k < 16; k++) {
         const int tile = real >> 4 * k & 15;
-        as_start |= (u64)(tile > top - *length ? tile + start - top : tile) << 4 * k;
+        as_start |= (u64)(tile > top - now ? tile + start - top : tile) << 4 * k;
     }
-    add_to_pool(L, *length, as_start, rng);
+    add_to_pool(L, now, as_start, rng);
     if (top == start)
         atomic_fetch_add_explicit(&L->exact, 1, memory_order_relaxed);
-    return top == start;
+    return top == start && (!L->only_from_roads || now >= (R->from < EARLY ? R->from : EARLY));
 }
 /* On the way to L's road a shorter one plays: it can practise from there, with the tiles that it sees. */
 static void feed_shorter(const late_t *L, u64 real, int length[MAX_ROADS], u64 *rng)
@@ -180,7 +200,7 @@ static void learn_road(const road_t *R, const u64 *boards, int length, int n, fl
         float x = chain_sum(R, ring[t & 3]), v = as_part(x), slope = v * (1 - v);
         /* How far x has to move for the chance to move by the error. Depends on nothing but x, or the chances would
          * come out too high or too low. */
-        x += learn_board(R->cells, ring[t & 3], (target - v) / (slope > 0.05f ? slope : 0.05f), alpha, &rnd);
+        x += learn_road_board(R->cells, ring[t & 3], (target - v) / (slope > 0.05f ? slope : 0.05f), alpha, &rnd);
         target = (1 - lambda) * as_part(x) + lambda * target;
     }
 }
@@ -189,7 +209,7 @@ static void learn_road(const road_t *R, const u64 *boards, int length, int n, fl
 static void set_scales(late_t *L)
 {
     road_t *R = L->net;
-    for (int w = longest(R) - 1; w >= R->from; w--) {
+    for (int w = longest(R) - 1; w >= learns_from(L); w--) {
         long all = 0, n = 0;
         int at = PARTS;
         for (int k = 0; k <= PARTS; k++)
@@ -216,8 +236,8 @@ static float worth_of(late_t *L, int w, u64 next, int length, float left, u64 re
     return v;
 }
 
-/* One game of a stage. The boards after each move go to boards[], how many there are to *n. Returns what its end was
- * worth. */
+/* One game of a stage, played by itself or as the network plays without it. The boards after each move go to boards[], how
+ * many there are to *n. Returns what its end was worth. */
 static float play_stage(late_t *L, int w, bool by_the_rest, u64 *boards, int *n, u64 *rng)
 {
     const road_t *R = L->net;
@@ -233,7 +253,8 @@ static float play_stage(late_t *L, int w, bool by_the_rest, u64 *boards, int *n,
         float left = 1;
         all_moves(real, real_after, reward);
         if (by_the_rest) {
-            if ((d = network_move(real, real_after, reward)) >= 0) {
+            d = w == L->trial ? whole_move(real, real_after, reward) : network_move(real, real_after, reward);
+            if (d >= 0) {
                 chain_moves(R, b, w, after);
                 next = after[d];
                 nw = settle(R, b, &next, w, &left);
@@ -269,14 +290,15 @@ static int play_on(late_t *L, u64 *rng)
 {
     u64 b = from_pool(L, 0, rng), after[4];
     int n = 0, length = 0, shorter[MAX_ROADS] = {0}, reward[4], d;
-    bool there = false;
+    bool there = false, second = false; /* it has the second tile of this road */
     while (b && !there && n < STAGE_MOVES && (d = whole_move(b, after, reward)) >= 0) {
         n++;
         if (reward[d] >= 1 << L->net->goal)
             break;
         b = spawn_fast(after[d], rng);
         there = feed(L, b, &length, rng);
-        if (!there)
+        second |= max_tile(b) == L->net->goal - 1 && (length & 255) > 1;
+        if (!there && !second)
             feed_shorter(L, b, shorter, rng);
     }
     atomic_fetch_add_explicit(&L->started[0], 1, memory_order_relaxed);
@@ -284,13 +306,23 @@ static int play_on(late_t *L, u64 *rng)
     return n;
 }
 
+/* How strongly this stage learns when the rest of the network learns at `alpha`. The first tiles of the last road that has
+ * them came last, and have a strength of their own. Those of the roads before it learn like the rest: at full strength
+ * they kept falling back every few hours, two or three stages at once. */
+static float strength_for(const late_t *L, int w, float alpha)
+{
+    const late_t *newest = NULL;
+    for (const late_t *l = late; l < late + nlate; l++)
+        newest = l->net->first < EARLY ? l : newest;
+    return w < EARLY && L == newest ? early_alpha : alpha;
+}
 /* One practice game, and learning from it. Returns how many moves it had, 0 if there is nothing to practise yet. */
 static int practise_late(u64 *boards, float alpha, float lambda, u64 *rng)
 {
     struct { late_t *L; int w; } all[MAX_ROADS * (CHAINS + 1)], pick;
     int count = 0, n;
     for (late_t *L = late; L < late + nlate; L++)
-        for (int w = 0; w <= longest(L->net); w = w ? w + 1 : L->net->from)
+        for (int w = 0; w <= longest(L->net); w = w ? w + 1 : learns_from(L))
             if (L->pooled[w])
                 all[count].L = L, all[count++].w = w;
     if (!count)
@@ -303,9 +335,16 @@ static int practise_late(u64 *boards, float alpha, float lambda, u64 *rng)
     if (!pick.w)
         n = play_on(pick.L, rng);
     else {
-        const float scale = pick.L->net->scale[pick.w], end = play_stage(pick.L, pick.w, false, boards, &n, rng);
+        /* On trial, all games are the others' at first, and later every second one. */
+        const bool trial = pick.w == pick.L->trial, both = trial && pick.L->spent[pick.w] > head_start * 1e6;
+        const bool others = trial && (!both || next_random64(rng) >> 63);
+        const float scale = pick.L->net->scale[pick.w], end = play_stage(pick.L, pick.w, others, boards, &n, rng);
+        if (both) {
+            atomic_fetch_add_explicit(&pick.L->tried[!others], 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&pick.L->gained[!others], (long)(end * 1e9f), memory_order_relaxed);
+        }
         /* as a part of the scale the stage behind it has, or of 1 for a table's chance */
-        learn_road(pick.L->net, boards, pick.w, n, end < scale ? end / scale : 1, pick.w < EARLY ? early_alpha : alpha, lambda, rng);
+        learn_road(pick.L->net, boards, pick.w, n, end < scale ? end / scale : 1, strength_for(pick.L, pick.w, alpha), lambda, rng);
     }
     atomic_fetch_add_explicit(&pick.L->spent[pick.w], n + 1, memory_order_relaxed);
     return n + 1;
@@ -316,7 +355,8 @@ static int practise_late(u64 *boards, float alpha, float lambda, u64 *rng)
  * tiles on the board are already worth, add up to the points it expects for the whole game. That says how good a board
  * is too, and its best move is the one that the rest of the network makes. So the stage gets those weights, for the
  * board as the rest would see it, and games of the rest show which chance goes with how many points:
- * x = slope * points + start. */
+ * x = slope * points + start. Until then its weights hold points, up to 131072 of them. */
+#define STEP (MOST / 131072.0f)
 static late_t *starting;
 static int stage;
 static atomic_uint next_block;
@@ -394,8 +434,8 @@ static void *start_weights(void *arg)
                     if (digit[k] && digit[k] < (int)S->base - (stage < 3 ? stage : 3))
                         sum += (digit[k] - 1) * (float)(1 << digit[k]) / 4;
             u32 bits;
-            memcpy(&bits, &seen, 4);
-            R->cells[i] = (cell_t){.w = sum, .a = bits >> 16};
+            memcpy(&bits, &(float){seen * STEP}, 4);
+            R->cells[i] = small_cell((cell_t){.w = sum * STEP, .a = bits >> 16});
         }
     return arg;
 }
@@ -429,12 +469,13 @@ static void *points_to_chances(void *arg)
     const u32 end = S->at + S->tab * LARGE + S->small_tab * SMALL;
     for (u32 from_; (from_ = S->at + atomic_fetch_add(&next_block, 1) * BLOCK_OF) < end;)
         for (u32 i = from_; i < end && i < from_ + BLOCK_OF; i++) {
-            u32 bits = (u32)R->cells[i].a << 16;
+            const cell_t c = full_cell(R->cells[i]);
+            u32 bits = (u32)c.a << 16;
             float seen;
             memcpy(&seen, &bits, 4);
             seen = 0.1f + seen * slope * TRUST;
             memcpy(&bits, &seen, 4);
-            R->cells[i] = (cell_t){.w = R->cells[i].w * slope + offset / LOOKUPS, .a = bits >> 16};
+            R->cells[i] = small_cell((cell_t){.w = c.w * slope + offset / LOOKUPS, .a = bits >> 16});
         }
     return arg;
 }
@@ -443,6 +484,8 @@ static late_t *ready_to_start(void)
 {
     for (late_t *L = late; L < late + nlate; L++) {
         const int from = L->net->from, last = longest(L->net);
+        if (L->trial)
+            continue;
         if (from > last ? L->exact >= ENOUGH && L->pooled[last] >= ENOUGH / 5 : from > L->net->first && L->spent[from] >= head_start * 1e6 && L->pooled[from - 1] >= ENOUGH / 5)
             return L;
     }
@@ -458,7 +501,12 @@ static void start_stage(late_t *L, int threads, char *report, size_t room)
     const int w = stage = R->from > longest(R) ? longest(R) : R->from - 1;
     starting = L;
     samples = malloc(SAMPLES * sizeof *samples);
-    R->from = w;
+    if (w < EARLY)
+        L->trial = w;
+    else
+        R->from = w;
+    R->scale[w] = 1; /* not known yet */
+    L->tried[0] = L->tried[1] = L->gained[0] = L->gained[1] = 0;
     L->started[w] = L->further[w] = L->worth[w] = nsamples = lesson_moves = 0;
     for (int i = 0; i < 3; i++) {
         if (i == 2) { /* the chance that goes with so many points: a logistic curve through the samples */
@@ -494,6 +542,28 @@ static void start_stage(late_t *L, int threads, char *report, size_t room)
     const long g = L->started[w];
     snprintf(report, room, "the road to a %d starts to learn with %d tile%s in place: so far %.1f%% of games get further from there (%.0f s)", 1 << R->goal, w, w == 1 ? "" : "s", 100.0 * L->further[w] / (g ? g : 1), late_clock() - t0);
     L->started[w] = L->further[w] = L->worth[w] = L->spent[w] = 0;
+}
+
+/* a road whose stage on trial has played enough games to tell how good it is */
+static late_t *ready_to_play(void)
+{
+    for (late_t *L = late; L < late + nlate; L++)
+        if (L->trial && L->tried[0] >= TRIAL_GAMES && L->tried[1] >= TRIAL_GAMES)
+            return L;
+    return NULL;
+}
+/* It plays from now on if its games end at least as well as those without it, and goes on learning otherwise. While
+ * nobody practises. Says which in `report`. */
+static bool end_trial(late_t *L, char *report, size_t room)
+{
+    const int w = L->trial;
+    const double without = (double)L->gained[0] / L->tried[0], with = (double)L->gained[1] / L->tried[1];
+    const bool good = with >= without;
+    if (good)
+        L->net->from = w, L->trial = 0;
+    L->tried[0] = L->tried[1] = L->gained[0] = L->gained[1] = 0;
+    snprintf(report, room, "the road to a %d %s with %d tile%s in place: a game is worth %.3g%% with it, %.3g%% without", 1 << L->net->goal, good ? "now plays" : "still only learns", w, w == 1 ? "" : "s", with / 1e7, without / 1e7);
+    return good;
 }
 
 /* How practice went since the last report: for every stage how many games got further, and for the first one what their
