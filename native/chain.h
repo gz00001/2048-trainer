@@ -463,6 +463,9 @@ static inline const road_t *road_of(uint8_t *seen, u64 *board, int *length)
  * is as unlikely as `unlikely` it looks no further. So it gets to look further where that matters: when few cells are
  * empty, and after a 2. */
 static float unlikely = 0;
+/* A move is only followed if its odds at first glance are at least this part of those of the best one. Where one move is
+ * clearly best, which is most of the time, that leaves far less to look at, and so more time to look further. */
+static float poor = 0;
 #define CHAIN_SEEN 16 /* bits: how many boards a search remembers */
 typedef struct {
     u64 board; /* mixed with the road, its length, and how far it looked from there */
@@ -495,14 +498,30 @@ static float chain_best(const road_t *R, chain_seen_t *seen, u64 b, int length, 
         return v;
     }
     u64 after[4];
+    u32 ix[4][LOOKUPS];
+    int w[4];
+    float glance[4] = {0}, first = 0;
     chain_moves(R, b, length, after);
     for (int d = 0; d < 4; d++) {
-        if (after[d] == b)
+        w[d] = after[d] == b ? -2 : settle(R, b, &after[d], length, &left[d]);
+        if (poor > 0 && w[d] >= 0) {
+            chain_look_up(R, after[d], w[d], ix[d]);
+            chain_fetch(R, ix[d]);
+        }
+    }
+    for (int d = 0; d < 4 && poor > 0; d++)
+        if (w[d] != -2) {
+            glance[d] = left[d];
+            if (w[d] != DONE)
+                glance[d] *= fmaxf(as_chance(R, chain_sum(R, ix[d]), w[d]), w[d] != length ? known(R, after[d], w[d]) : -1);
+            first = fmaxf(first, glance[d]);
+        }
+    for (int d = 0; d < 4; d++) {
+        if (w[d] == -2 || glance[d] * (1 - first) < poor * first * (1 - glance[d]))
             continue;
-        int w = settle(R, b, &after[d], length, &left[d]);
         float v = left[d];
-        if (w != DONE)
-            v *= fmaxf(chain_after(R, seen, after[d], w, look, likely), w != length ? known(R, after[d], w) : -1);
+        if (w[d] != DONE)
+            v *= fmaxf(chain_after(R, seen, after[d], w[d], look, likely), w[d] != length ? known(R, after[d], w[d]) : -1);
         if (v > top) {
             top = v;
             if (move)

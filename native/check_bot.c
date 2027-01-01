@@ -295,9 +295,11 @@ static void check_options(void)
 {
     OK(TOLD("--games", "1", "--look", "5", "--road-look", "6", "--unlikely", "0.002"), "5 and 6 tiles ahead, as long as they are likely");
     OK(look == 5 && road_look == 6 && unlikely == 0.002f, "looks %d and %d ahead, unlikely is %f", look, road_look, unlikely);
-    OK(TOLD("--games", "1", "--look", "2") && look == 2 && unlikely == 0, "without --unlikely it looks everywhere");
+    OK(TOLD("--games", "1", "--poor", "0.3") && poor == 0.3f, "only follows moves with %f of the best one's odds", poor);
+    OK(TOLD("--games", "1", "--look", "2") && look == 2 && unlikely == 0 && poor == 0, "without --unlikely and --poor it looks everywhere");
     OK(!TOLD("--games", "1", "--look", "5") && !TOLD("--games", "1", "--road-look", "5"), "5 tiles ahead everywhere would take forever");
     OK(!TOLD("--games", "1", "--unlikely", "1") && !TOLD("--games", "1", "--unlikely", "-1"), "that isn't a chance");
+    OK(!TOLD("--games", "1", "--poor", "1.1") && !TOLD("--games", "1", "--poor", "-1"), "that isn't a part");
     options(0, NULL, false);
 }
 

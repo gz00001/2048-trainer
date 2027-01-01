@@ -892,16 +892,23 @@ static void check_roads(void)
 }
 
 /* Looking ahead as anyone would write it down: every move, every tile that can come after it, and so on, and nothing
- * remembered. A board that is as unlikely as `unlikely` or more is only looked at, not further ahead from it. `worth` is
- * for each move, -1 if it can't be made. */
+ * remembered. A board that is as unlikely as `unlikely` or more is only looked at, not further ahead from it, and so is a
+ * move with less than `poor` times the odds of the best one at first glance. `worth` is for each move, -1 if it can't be
+ * made or isn't followed. */
 static float plain_best(const road_t *R, u64 b, int length, int ahead, double likely, float worth[4])
 {
     u64 after[4];
-    float top = -1, left, some[4];
+    float top = -1, left, some[4], glance[4], first = 0;
     chain_moves(R, b, length, after);
     for (int d = 0; d < 4; d++) {
+        u64 next = after[d];
+        const int w = next == b ? length : settle(R, b, &next, length, &left);
+        glance[d] = next == b ? 0 : left * chain_worth(R, next, w, w != length);
+        first = fmaxf(first, glance[d]);
+    }
+    for (int d = 0; d < 4; d++) {
         worth[d] = -1;
-        if (after[d] == b)
+        if (after[d] == b || (ahead && glance[d] * (1 - first) < poor * first * (1 - glance[d])))
             continue;
         const int w = settle(R, b, &after[d], length, &left);
         double v = 0;
@@ -945,14 +952,15 @@ static void check_looking_ahead(void)
         }
         const int length = chain_of(R, cells16, &b, &pair);
         for (int ahead = 0; ahead <= 2; ahead++)
-            for (int part = 0; part < (ahead ? 3 : 1); part++) {
+            for (int part = 0; part < (ahead ? 6 : 1); part++) {
                 int move;
                 float worth[4];
-                unlikely = part == 2 ? 0.05f : part ? 0.02f : 0;
+                unlikely = part % 3 == 2 ? 0.05f : part % 3 ? 0.02f : 0;
+                poor = part / 3 * 0.8f;
                 memset(seen, 0, sizeof *seen << CHAIN_SEEN);
                 const float want = plain_best(R, b, length, ahead, 1, worth), got = chain_best(R, seen, b, length, ahead, 1, &move);
                 least = fminf(least, want), most = fmaxf(most, want);
-                OK(fabsf(got - want) < 1e-5, "board %016llx, %d ahead, unlikely is %.2f: worth %f, not %f", (long long)b, ahead, unlikely, got, want);
+                OK(fabsf(got - want) < 1e-5, "board %016llx, %d ahead, unlikely is %.2f, poor is %.1f: worth %f, not %f", (long long)b, ahead, unlikely, poor, got, want);
                 if (ahead) { /* the same board can be on the other road too, and then it means something else */
                     const float want2 = plain_best(other, b, length, ahead, 1, worth), got2 = chain_best(other, seen, b, length, ahead, 1, &(int){0});
                     OK(fabsf(got2 - want2) < 1e-5, "board %016llx, %d ahead on the other road: worth %f, not %f", (long long)b, ahead, got2, want2);
@@ -962,7 +970,7 @@ static void check_looking_ahead(void)
             }
     }
     OK(most - least > 0.1, "all boards are worth about the same, so this says little: %f to %f", least, most);
-    unlikely = 0;
+    unlikely = poor = 0;
     free(seen);
     munmap(R->cells, R->ncells * sizeof *R->cells);
     munmap(other->cells, other->ncells * sizeof *other->cells);

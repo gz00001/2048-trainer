@@ -80,6 +80,7 @@ test("the player gets its network, and is told about its endgame tables", () => 
   assert.deepEqual(options(), two, "it knows itself how large its tables are");
   assert.deepEqual(options("--look", "1", "--tables", "0"), ["--look", "1", "--road-look", "1", "--tables", "0"]);
   assert.deepEqual(options("--look", "4", "--unlikely", "0.002"), ["--look", "4", "--road-look", "4", "--unlikely", "0.002"]);
+  assert.deepEqual(options("--look", "2", "--road-look", "5", "--poor", "0.3"), ["--look", "2", "--road-look", "5", "--poor", "0.3"]);
   assert.deepEqual(options("--tables", "3.6", "--keep-tables", "tables.bin"), [...two, "--tables", "3.6", "--keep-tables", "tables.bin"]);
 });
 

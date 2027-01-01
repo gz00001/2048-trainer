@@ -12,6 +12,8 @@
  * --look     how many tiles to look ahead (default 1), and --road-look on the road to a 16384 or more (default 1)
  * --unlikely CHANCE  look no further from a board that is as unlikely as this or more, which is what makes more than three
  *            tiles ahead possible (default 0: look everywhere)
+ * --poor PART  on the road to a 16384 or more, only follow moves with at least this part of the best one's odds at first
+ *            glance (default 0: follow them all)
  * and with --games:
  * --seed     which games (default 1; 0 is the trainer's test games)
  * --start FILE              start from the boards in FILE, one a line, instead of an empty board
@@ -252,7 +254,7 @@ static bool options(int argc, char **argv, bool first)
     ngames = until = nkeep = 0;
     nstarts = 0;
     look = road_look = 1;
-    unlikely = 0;
+    unlikely = poor = 0;
     for (int i = 0; i + 1 < argc; i += 2) {
         char *v = argv[i + 1];
         if (first && !strcmp(argv[i], "--socket")) socket_path = v;
@@ -265,6 +267,7 @@ static bool options(int argc, char **argv, bool first)
         else if (!strcmp(argv[i], "--road-look")) road_look = atoi(v);
         else if (!strcmp(argv[i], "--look")) look = atoi(v);
         else if (!strcmp(argv[i], "--unlikely")) unlikely = atof(v);
+        else if (!strcmp(argv[i], "--poor")) poor = atof(v);
         else if (!strcmp(argv[i], "--start")) start = v;
         else if (!strcmp(argv[i], "--until")) until = atoi(v);
         else if (!strcmp(argv[i], "--keep-at")) list = v;
@@ -273,7 +276,7 @@ static bool options(int argc, char **argv, bool first)
         else wrong = true;
     }
     const int furthest = unlikely > 0 ? 9 : 4; /* everywhere, or only from boards that are likely enough */
-    if (wrong || threads < 1 || threads > 16 || look < 0 || look >= furthest || road_look < 0 || road_look > furthest || !(unlikely >= 0 && unlikely < 1) || !list != !keep)
+    if (wrong || threads < 1 || threads > 16 || look < 0 || look >= furthest || road_look < 0 || road_look > furthest || !(unlikely >= 0 && unlikely < 1) || !(poor >= 0 && poor <= 1) || !list != !keep)
         return false;
     if (start && !read_starts(start)) {
         fprintf(stderr, "no boards in %s\n", start);
@@ -333,7 +336,7 @@ int main(int argc, char **argv)
             plan = argv[i + 1];
     net_path = argv[1];
     if (argc < 4 || !options(argc - 2, argv + 2, true) || !!socket_path + (ngames > 0) + !!plan != 1) {
-        fprintf(stderr, "usage: bot NETWORK (--socket PATH | --games N | --plan FILE) [--tables GB [--keep-tables FILE]] [--threads N] [--look N] [--road-look N] [--unlikely CHANCE] [--seed N] [--start FILE] [--until N] [--keep-at N,... --pool P]\n");
+        fprintf(stderr, "usage: bot NETWORK (--socket PATH | --games N | --plan FILE) [--tables GB [--keep-tables FILE]] [--threads N] [--look N] [--road-look N] [--unlikely CHANCE] [--poor PART] [--seed N] [--start FILE] [--until N] [--keep-at N,... --pool P]\n");
         return 2;
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
