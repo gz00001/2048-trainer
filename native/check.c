@@ -938,8 +938,8 @@ static void check_longer_road(void)
     memcpy(roads, before, sizeof before);
 }
 
-/* The same for a road's weights, which have 4 bytes with everything. Their sizes are only known to a power of two and
- * their rates to 10 bits, but on average they must come out right, also when the steps are too small for one of its own. */
+/* The same for a road's weights, which have 5 bytes with everything. Their sizes are only known to a power of two and
+ * their rates to 13 bits, but on average they must come out right, also when the steps are too small for one of its own. */
 static void check_road_learning(void)
 {
     enum { TRIES = 40, ERRORS = 5000 };
@@ -985,7 +985,7 @@ static void check_road_learning(void)
                 jitter += (c.w - w[i]) * (c.w - w[i]);
             }
             for (int i = 0; i < LOOKUPS; i++)
-                R->cells[ix[i]] = (road_cell_t){0, 0};
+                R->cells[ix[i]] = (road_cell_t){0};
         }
         OK(alone > 50 * TRIES, "only %d weights that are looked up once", alone / TRIES);
         OK(fabs(size / alone) < 0.04, "sizes are off by %f on average", size / alone);
@@ -997,13 +997,37 @@ static void check_road_learning(void)
         if (part == 1)
             OK(sqrt(jitter / alone) < 0.002, "rounding moves a weight by %f", sqrt(jitter / alone));
     }
+    /* Weights that start the same and learn the same stay the same, but for the rounding. That adds up over the errors, and
+     * nothing takes it back quickly: in 4 bytes they were 0.002 to 0.003 apart here, ten times as far as in the 8 that they
+     * had before, and the stretches got worse with practice instead of better. */
+    for (int part = 0; part < 4; part++) {
+        const float from = part & 1 ? -0.1f : 0.02f, alpha = part < 2 ? 0.1f : 0.03f;
+        double apart = 0;
+        u32 row[LOOKUPS];
+        for (int try = 0; try < 3; try++) {
+            u64 z = next_random64(&seed), y = next_random64(&seed);
+            uint32x4_t rnd = {(u32)z | 1, (z >> 32) | 1, (u32)y | 1, (y >> 32) | 1};
+            double mean = 0;
+            for (int i = 0; i < LOOKUPS; i++)
+                R->cells[row[i] = i] = small_cell((cell_t){.w = from, .a = 0x4480, .r = 300});
+            for (int n = 0; n < 20 * ERRORS; n++)
+                learn_road_board(R->cells, row, (next_random64(&seed) >> 32) / 2147483648.0 - 1, alpha, &rnd);
+            for (int i = 0; i < LOOKUPS; i++)
+                mean += full_cell(R->cells[i]).w / LOOKUPS;
+            for (int i = 0; i < LOOKUPS; i++) {
+                const double d = full_cell(R->cells[i]).w - mean;
+                apart += d * d / LOOKUPS / 3, R->cells[i] = (road_cell_t){0};
+            }
+        }
+        OK(sqrt(apart) < 0.0008, "strength %.2f: rounding moves weights of %.2f apart by %f", alpha, from, sqrt(apart));
+    }
     /* there and back */
     for (int i = 0; i < 100000; i++) {
         const u64 z = next_random64(&seed);
-        const road_cell_t c = {(int16_t)((int)(z & 0xffff) % 65535 - 32767), (u16)((z >> 16 & 0x7ff) | (1 + (z >> 32) % 31) << 11)};
+        const road_cell_t c = {(int16_t)((int)(z & 0xffff) % 65535 - 32767), (u16)((z >> 16 & 0x7ff) | (1 + (z >> 32) % 31) << 11), z >> 40};
         const cell_t in_full = full_cell(c);
         const road_cell_t back = small_cell(in_full);
-        OK(back.root == c.root && back.rate >> 11 == c.rate >> 11 && abs(full_cell(back).r - in_full.r) < 2, "%d %04x becomes %d %04x", c.root, c.rate, back.root, back.rate);
+        OK(root_of(&back) == root_of(&c) && back.rate >> 11 == c.rate >> 11 && abs(full_cell(back).r - in_full.r) < 2, "%d %04x becomes %d %04x", root_of(&c), c.rate, root_of(&back), back.rate);
     }
     /* Errors that cancel out leave a weight where it is, also one that is far from 0. In equal steps of 1/FINE it crept up
      * by 0.003 here: adding a weight, what it learns and the chance is one rounding too many for a float. */
@@ -1021,11 +1045,11 @@ static void check_road_learning(void)
                 learn_road_board(R->cells, ix, -err, 0.02f, &rnd);
             }
             for (int i = 0; i < LOOKUPS; i++)
-                moved += full_cell(R->cells[ix[i]]).w - from, R->cells[ix[i]] = (road_cell_t){0, 0};
+                moved += full_cell(R->cells[ix[i]]).w - from, R->cells[ix[i]] = (road_cell_t){0};
         }
         OK(fabs(moved / 10 / LOOKUPS) < 0.0008, "errors that cancel out move a weight from %f by %f", from, moved / 10 / LOOKUPS);
     }
-    OK(!full_cell((road_cell_t){5, 0}).a && !small_cell((cell_t){1, 0, 0}).rate, "a weight that never learned has a rate");
+    OK(!full_cell((road_cell_t){.root = 5}).a && !small_cell((cell_t){1, 0, 0}).rate, "a weight that never learned has a rate");
     memcpy(roads, before, sizeof before);
 }
 

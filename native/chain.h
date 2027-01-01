@@ -36,21 +36,23 @@ typedef struct {
     u16 digits[4096];
 } chain_set_t;
 /* Playing needs only the weights, in steps of 1/FINE. Training needs how every weight learns too, as in a cell_t
- * (engine.h), but there are so many that they get 4 bytes with everything. In `rate`, from the top: 5 bits for the power
+ * (engine.h), but there are so many that they get 5 bytes with everything. In `rate`, from the top: 5 bits for the power
  * of two that `a` is nearest to (0: it never learned), 1 for the sign of `r`, and 10 for the root of its size, which
- * makes the steps finer the closer it is to 0.
+ * makes the steps finer the closer it is to 0. `more` has 5 more bits of the weight and then 3 more of that root.
  *
- * `root` is the root of the weight in UNITs, with the weight's sign, for the same reason: nearly all weights are below
- * 0.125, and there it is 11 times finer than FINE or more. What a weight learns is rounded up or down by chance, and at
- * a low strength that moves it further than what it learned. In steps of 1/FINE that was five times as much. */
+ * `root`, with those 5 bits, is the root of the weight in UNITs, with the weight's sign, for the same reason: nearly all
+ * weights are below 0.125. What a weight learns is rounded up or down by chance, and at a low strength that moves it
+ * further than what it learned. Without `more`, weights that should be the same were four to nine times as far apart. */
 #define FINE 2048
 #define MOST 4 /* the largest weight */
-#define UNIT (MOST / (32767.0f * 32767))
-typedef struct {
+#define ROOT_MOST 1048575 /* the largest root: 20 bits */
+#define UNIT (MOST / ((float)ROOT_MOST * ROOT_MOST))
+typedef struct __attribute__((packed)) {
     int16_t root;
     u16 rate;
+    uint8_t more;
 } road_cell_t;
-#define ROOTS 1023
+#define ROOTS 8191
 #define SEEN_FROM 122 /* 1 in those 5 bits is a float with an exponent of this + 1: 2^-4. 31 is 2^26 */
 typedef struct {
     int goal; /* the tile on the way: 16 is a 65536 */
@@ -273,6 +275,7 @@ static inline void chain_fetch(const road_t *R, const u32 *ix)
         for (int i = 0; i < LOOKUPS; i++)
             fetch_from(&R->weights[ix[i]]);
 }
+static inline int root_of(const road_cell_t *c) { return c->root * 32 + (c->more >> 3); }
 static inline float chain_sum(const road_t *R, const u32 *ix)
 {
     int64_t sum = 0;
@@ -282,8 +285,8 @@ static inline float chain_sum(const road_t *R, const u32 *ix)
         return sum * (1.0f / FINE);
     }
     for (int i = 0; i < LOOKUPS; i++) {
-        const int root = R->cells[ix[i]].root;
-        sum += root * abs(root);
+        const int64_t root = root_of(&R->cells[ix[i]]);
+        sum += root * (root < 0 ? -root : root);
     }
     return sum * UNIT;
 }
@@ -291,13 +294,15 @@ static inline float chain_sum(const road_t *R, const u32 *ix)
 static inline int16_t in_steps(float w) { return lrintf(fminf(fmaxf(w * FINE, -32767), 32767)); }
 static inline cell_t full_cell(road_cell_t c)
 {
-    const int seen = c.rate >> 11, root = c.rate & ROOTS, r = lrintf(root * root * (32767.0f / (ROOTS * ROOTS)));
-    return (cell_t){.w = c.root * abs(c.root) * UNIT, .a = seen ? (seen + SEEN_FROM) << 7 : 0, .r = c.rate >> 10 & 1 ? -r : r};
+    const int seen = c.rate >> 11, root = (c.rate & 1023) << 3 | (c.more & 7), r = lrintf((float)root * root * (32767.0f / ((float)ROOTS * ROOTS)));
+    const float w = root_of(&c);
+    return (cell_t){.w = w * fabsf(w) * UNIT, .a = seen ? (seen + SEEN_FROM) << 7 : 0, .r = c.rate >> 10 & 1 ? -r : r};
 }
 static inline road_cell_t small_cell(cell_t c)
 {
     const int seen = ((c.a + 64) >> 7) - SEEN_FROM, root = lrintf(sqrtf(abs(c.r) / 32767.0f) * ROOTS);
-    return (road_cell_t){lrintf(copysignf(fminf(sqrtf(fabsf(c.w) / UNIT), 32767), c.w)), (c.a ? seen < 1 ? 1 : seen > 31 ? 31 : seen : 0) << 11 | (c.r < 0) << 10 | root};
+    const int w = lrintf(copysignf(fminf(sqrtf(fabsf(c.w) / UNIT), ROOT_MOST), c.w));
+    return (road_cell_t){w >> 5, (c.a ? seen < 1 ? 1 : seen > 31 ? 31 : seen : 0) << 11 | (c.r < 0) << 10 | root >> 3, (w & 31) << 3 | (root & 7)};
 }
 #ifdef WITH_NEON
 /* learn_board() of engine.h for a road. All three numbers are rounded up or down by chance, so that on average they come
@@ -318,34 +323,38 @@ static inline float learn_road_board(road_cell_t *all, const u32 *ix, float err,
         vminq_u32(vsubq_u32(vcvtq_u32_f32(under), up), vdupq_n_u32(most));                                              \
     })
     for (int i = 0; i < LOOKUPS; i += 4) {
-        u32 *c0 = (u32 *)&all[ix[i]], *c1 = (u32 *)&all[ix[i + 1]], *c2 = (u32 *)&all[ix[i + 2]], *c3 = (u32 *)&all[ix[i + 3]];
-        uint32x4_t c = vld1q_lane_u32(c3, vld1q_lane_u32(c2, vld1q_lane_u32(c1, vld1q_lane_u32(c0, zero, 0), 1), 2), 3);
-        const uint32x4_t seen = vshrq_n_u32(c, 27), never = vceqzq_u32(seen);
-        float32x4_t w = vcvtq_f32_s32(vshrq_n_s32(vshlq_n_s32(vreinterpretq_s32_u32(c), 16), 16));
+        uint8_t *c0 = (uint8_t *)&all[ix[i]], *c1 = (uint8_t *)&all[ix[i + 1]], *c2 = (uint8_t *)&all[ix[i + 2]], *c3 = (uint8_t *)&all[ix[i + 3]];
+        uint32x4_t c = vld1q_lane_u32((u32 *)c3, vld1q_lane_u32((u32 *)c2, vld1q_lane_u32((u32 *)c1, vld1q_lane_u32((u32 *)c0, zero, 0), 1), 2), 3);
+        uint8x16_t more = vreinterpretq_u8_u32(zero);
+        more = vld1q_lane_u8(c3 + 4, vld1q_lane_u8(c2 + 4, vld1q_lane_u8(c1 + 4, vld1q_lane_u8(c0 + 4, more, 0), 4), 8), 12);
+        const uint32x4_t m = vreinterpretq_u32_u8(more), seen = vshrq_n_u32(c, 27), never = vceqzq_u32(seen);
+        const int32x4_t high = vshrq_n_s32(vshlq_n_s32(vreinterpretq_s32_u32(c), 16), 16);
+        float32x4_t w = vcvtq_f32_s32(vorrq_s32(vshlq_n_s32(high, 5), vreinterpretq_s32_u32(vshrq_n_u32(m, 3))));
         w = vmulq_f32(w, vabsq_f32(w));
         float32x4_t a = vreinterpretq_f32_u32(vbicq_u32(vshlq_n_u32(vaddq_u32(seen, vdupq_n_u32(SEEN_FROM)), 23), never));
-        float32x4_t root = vcvtq_f32_u32(vandq_u32(vshrq_n_u32(c, 16), vdupq_n_u32(ROOTS)));
-        float32x4_t rate = vmulq_n_f32(vmulq_f32(root, root), 1.0f / (ROOTS * ROOTS));
+        float32x4_t root = vcvtq_f32_u32(vorrq_u32(vshlq_n_u32(vandq_u32(vshrq_n_u32(c, 16), vdupq_n_u32(1023)), 3), vandq_u32(m, vdupq_n_u32(7))));
+        float32x4_t rate = vmulq_n_f32(vmulq_f32(root, root), 1 / ((float)ROOTS * ROOTS));
         float32x4_t r = vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(rate), vandq_u32(vshlq_n_u32(c, 5), vdupq_n_u32(1u << 31))));
         rate = vbslq_f32(never, one, rate);
         rates = vaddq_f32(rates, rate);
         a = vaddq_f32(a, size);
         r = vaddq_f32(r, vdivq_f32(vfmsq_f32(e, r, size), a));
-        const uint32x4_t n = noise(rnd), m = noise(rnd);
+        const uint32x4_t n = noise(rnd), n2 = noise(rnd);
         w = vfmaq_n_f32(w, rate, alpha * err / LOOKUPS / UNIT);
-        const int32x4_t w_size = vreinterpretq_s32_u32(ROOT(vabsq_f32(w), vandq_u32(n, low), 32767));
+        const int32x4_t w_size = vreinterpretq_s32_u32(ROOT(vabsq_f32(w), vandq_u32(n, low), ROOT_MOST));
         const int32x4_t w_out = vbslq_s32(vcltzq_f32(w), vnegq_s32(w_size), w_size);
         /* the next power of two up as often as `a` is on its way there */
-        int32x4_t seen_out = vsubq_s32(vreinterpretq_s32_u32(vshrq_n_u32(vaddq_u32(vreinterpretq_u32_f32(a), vshrq_n_u32(m, 9)), 23)), vdupq_n_s32(SEEN_FROM));
+        int32x4_t seen_out = vsubq_s32(vreinterpretq_s32_u32(vshrq_n_u32(vaddq_u32(vreinterpretq_u32_f32(a), vshrq_n_u32(n2, 9)), 23)), vdupq_n_s32(SEEN_FROM));
         seen_out = vmaxq_s32(vminq_s32(seen_out, vdupq_n_s32(31)), vdupq_n_s32(1));
-        const uint32x4_t root_out = ROOT(vmulq_n_f32(vabsq_f32(r), ROOTS * ROOTS), vshrq_n_u32(n, 16), ROOTS);
-        c = vorrq_u32(vandq_u32(vreinterpretq_u32_s32(w_out), low), vshlq_n_u32(root_out, 16));
+        const uint32x4_t root_out = ROOT(vmulq_n_f32(vabsq_f32(r), (float)ROOTS * ROOTS), vshrq_n_u32(n, 16), ROOTS);
+        c = vorrq_u32(vandq_u32(vreinterpretq_u32_s32(vshrq_n_s32(w_out, 5)), low), vshlq_n_u32(vshrq_n_u32(root_out, 3), 16));
         c = vorrq_u32(c, vshrq_n_u32(vandq_u32(vreinterpretq_u32_f32(r), vdupq_n_u32(1u << 31)), 5));
         c = vorrq_u32(c, vshlq_n_u32(vreinterpretq_u32_s32(seen_out), 27));
-        vst1q_lane_u32(c0, c, 0);
-        vst1q_lane_u32(c1, c, 1);
-        vst1q_lane_u32(c2, c, 2);
-        vst1q_lane_u32(c3, c, 3);
+        more = vreinterpretq_u8_u32(vorrq_u32(vshlq_n_u32(vandq_u32(vreinterpretq_u32_s32(w_out), vdupq_n_u32(31)), 3), vandq_u32(root_out, vdupq_n_u32(7))));
+        vst1q_lane_u32((u32 *)c0, c, 0), vst1q_lane_u8(c0 + 4, more, 0);
+        vst1q_lane_u32((u32 *)c1, c, 1), vst1q_lane_u8(c1 + 4, more, 4);
+        vst1q_lane_u32((u32 *)c2, c, 2), vst1q_lane_u8(c2 + 4, more, 8);
+        vst1q_lane_u32((u32 *)c3, c, 3), vst1q_lane_u8(c3 + 4, more, 12);
     }
 #undef ROOT
 #undef CHANCE
