@@ -58,7 +58,7 @@ static double head_start = 5; /* how many million moves a stage makes before the
 /* The early lengths of the chain came later than the others and take the longest games, so they get this many times the
  * practice. */
 #define EARLY_SHARE 4
-static float early_alpha = 1;
+static float early_alpha = 1, older_alpha = 1; /* see strength_for() */
 
 static double late_clock(void)
 {
@@ -308,14 +308,21 @@ static int play_on(late_t *L, u64 *rng)
 }
 
 /* How strongly this stage learns when the rest of the network learns at `alpha`. The first tiles of the last road that has
- * them came last, and have a strength of their own. Those of the roads before it learn like the rest: at full strength
- * they kept falling back every few hours, two or three stages at once. */
+ * them came last, and have a strength of their own. So do those of the roads before it, because practice can make them
+ * worse. Their games are so long that nearly all good moves are almost equally good, and what it learns blurs the
+ * difference: after 30 million moves the 2nd step to a 32768 was made in 89% of cases at a tenth of full strength or
+ * less, 88% at three tenths and 86% at full strength. At 0 they stay as they are. */
 static float strength_for(const late_t *L, int w, float alpha)
 {
     const late_t *newest = NULL;
     for (const late_t *l = late; l < late + nlate; l++)
         newest = l->net->first < EARLY ? l : newest;
-    return w < EARLY && L == newest ? early_alpha : alpha;
+    return w >= EARLY ? alpha : L == newest ? early_alpha : older_alpha;
+}
+/* What a stage gets of the moves. One that stays as it is only has to bring boards to the next one. */
+static float share_of(const late_t *L, int w, float alpha)
+{
+    return L->share[w] / (w && w < EARLY && strength_for(L, w, alpha) == 0 ? EARLY_SHARE : 1);
 }
 /* One practice game, and learning from it. Returns how many moves it had, 0 if there is nothing to practise yet. */
 static int practise_late(u64 *boards, float alpha, float lambda, u64 *rng)
@@ -331,7 +338,7 @@ static int practise_late(u64 *boards, float alpha, float lambda, u64 *rng)
     /* of two stages the one that is further behind: a game of an early stage takes a hundred times as long */
     const int i = next_random64(rng) % count, j = next_random64(rng) % count;
     pick.L = all[i].L, pick.w = all[i].w;
-    if (all[j].L->spent[all[j].w] * pick.L->share[pick.w] < pick.L->spent[pick.w] * all[j].L->share[all[j].w])
+    if (all[j].L->spent[all[j].w] * share_of(pick.L, pick.w, alpha) < pick.L->spent[pick.w] * share_of(all[j].L, all[j].w, alpha))
         pick.L = all[j].L, pick.w = all[j].w;
     if (!pick.w)
         n = play_on(pick.L, rng);
@@ -340,12 +347,14 @@ static int practise_late(u64 *boards, float alpha, float lambda, u64 *rng)
         const bool trial = pick.w == pick.L->trial, both = trial && pick.L->spent[pick.w] > head_start * 1e6;
         const bool others = trial && (!both || next_random64(rng) >> 63);
         const float scale = pick.L->net->scale[pick.w], end = play_stage(pick.L, pick.w, others, boards, &n, rng);
+        const float strength = strength_for(pick.L, pick.w, alpha);
         if (both) {
             atomic_fetch_add_explicit(&pick.L->tried[!others], 1, memory_order_relaxed);
             atomic_fetch_add_explicit(&pick.L->gained[!others], (long)(end * 1e9f), memory_order_relaxed);
         }
         /* as a part of the scale the stage behind it has, or of 1 for a table's chance */
-        learn_road(pick.L->net, boards, pick.w, n, end < scale ? end / scale : 1, strength_for(pick.L, pick.w, alpha), lambda, rng);
+        if (strength > 0)
+            learn_road(pick.L->net, boards, pick.w, n, end < scale ? end / scale : 1, strength, lambda, rng);
     }
     atomic_fetch_add_explicit(&pick.L->spent[pick.w], n + 1, memory_order_relaxed);
     return n + 1;

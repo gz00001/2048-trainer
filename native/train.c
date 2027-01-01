@@ -20,6 +20,7 @@
  * --steps       ROUND:STRENGTH,... from this round on it learns with this part of --alpha, for good: 400:0.1,1800:0.03.
  *               Without it, going back to full strength after a save undoes what the gentle rounds had won
  * --early-steps the same for the first three lengths of the last road that has them: they came last, and have more to learn
+ * --older-steps the same for the first three lengths of the roads before it. 0 is allowed here: they stay as they are
  *
  * It plays practice games against itself and learns from each one: whole games, and for the last part of the network the
  * way to a 16384, a 32768 and a 65536 in pieces (late.h). After every round it plays the same whole games as a test, without
@@ -87,7 +88,7 @@ typedef struct {
     } at[16];
     int n;
 } steps_t;
-static steps_t steps, early_steps;
+static steps_t steps, early_steps, older_steps;
 static int goals[MAX_ROADS] = {14, 15, 16}, firsts[MAX_ROADS] = {EARLY, 1, 1}, ngoals = 3;
 
 static worker_t *workers;
@@ -350,8 +351,8 @@ static void write_status(void)
         add(&t, "null");
     else
         add(&t, "%.1f", temp);
-    add(&t, ",\"maxTemp\":%g,\"gen\":%d,\"threads\":%d,\"progress\":%.5f,\"movesPerSec\":%.0f,\"moves\":%lld,\"games\":%lld,\"alpha\":%.6g,\"earlyAlpha\":%.6g,\"recentAvg\":%.0f,\"testGames\":%d,\"saveEvery\":%.0f,", max_temp, round_now, threads,
-        progress(), speed, (long long)moves, (long long)games, alpha, early_alpha, recent_avg, ntest, save_hours * 3600);
+    add(&t, ",\"maxTemp\":%g,\"gen\":%d,\"threads\":%d,\"progress\":%.5f,\"movesPerSec\":%.0f,\"moves\":%lld,\"games\":%lld,\"alpha\":%.6g,\"earlyAlpha\":%.6g,\"olderAlpha\":%.6g,\"recentAvg\":%.0f,\"testGames\":%d,\"saveEvery\":%.0f,", max_temp, round_now, threads,
+        progress(), speed, (long long)moves, (long long)games, alpha, early_alpha, older_alpha, recent_avg, ntest, save_hours * 3600);
     add(&t, "\"lookGames\":%d,\"looking\":%s,", nlook, job == LOOK_TEST ? "true" : "false");
     const test_t *best = best_test();
     if (tests_made) {
@@ -657,13 +658,13 @@ static float strength(double hours_a_round)
     return rounds <= NGENTLE ? full_alpha * GENTLE[rounds - 1] : full_alpha;
 }
 
-/* the text of --steps; false if it isn't rounds that go up, each with a strength from 0 to 1 */
-static bool read_steps(const char *text, steps_t *s)
+/* the text of --steps; false if it isn't rounds that go up, each with a strength up to 1, above 0 or with `zero` also 0 */
+static bool read_steps(const char *text, steps_t *s, bool zero)
 {
     for (int used; s->n < (int)(sizeof s->at / sizeof *s->at); text++, s->n++) {
         if (sscanf(text, "%d:%f%n", &s->at[s->n].round, &s->at[s->n].part, &used) != 2)
             return false;
-        if (!(s->at[s->n].part > 0 && s->at[s->n].part <= 1) || (s->n && s->at[s->n].round <= s->at[s->n - 1].round))
+        if (!((s->at[s->n].part > 0 || (zero && s->at[s->n].part == 0)) && s->at[s->n].part <= 1) || (s->n && s->at[s->n].round <= s->at[s->n - 1].round))
             return false;
         text += used;
         if (*text != ',')
@@ -720,8 +721,8 @@ int main(int argc, char **argv)
         else if (!strcmp(k, "--look-games")) nlook = atoi(v);
         else if (!strcmp(k, "--alpha")) alpha = full_alpha = atof(v);
         else if (!strcmp(k, "--settle")) settles = atoi(v);
-        else if (!strcmp(k, "--steps") || !strcmp(k, "--early-steps")) {
-            if (!read_steps(v, k[2] == 's' ? &steps : &early_steps)) {
+        else if (!strcmp(k, "--steps") || !strcmp(k, "--early-steps") || !strcmp(k, "--older-steps")) {
+            if (!read_steps(v, k[2] == 's' ? &steps : k[2] == 'e' ? &early_steps : &older_steps, k[2] == 'o')) {
                 fprintf(stderr, "wrong %s %s: it goes like 400:0.1,1800:0.03\n", k, v);
                 return 2;
             }
@@ -831,6 +832,7 @@ int main(int argc, char **argv)
         const double start = seconds();
         alpha = strength(round);
         early_alpha = early_steps.n ? full_alpha * part_now(&early_steps) : alpha;
+        older_alpha = older_steps.n ? full_alpha * part_now(&older_steps) : alpha;
         keep_at("training", PRACTICE);
         if (stopping || !run_test("testing"))
             break;

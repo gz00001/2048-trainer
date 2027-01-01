@@ -235,19 +235,20 @@ test("from a given round on the trainer learns more gently, also after a restart
   const dir = join(work, "steps"), run = join(work, "steps-run");
   mkdirSync(run);
   const history = () => JSON.parse(readFileSync(join(run, "history.json"), "utf8")) as { gen: number; alpha: number }[];
-  const start = (steps: string, early = "2:0.5") => {
-    const p = spawn(build("train"), ["--dir", dir, "--status", join(run, "status.json"), "--threads", "2", "--round", "0.3", "--test-games", "20", "--look-games", "0", "--max-temp", "200", "--tables", "0", "--steps", steps, "--early-steps", early]);
+  const start = (steps: string, early = "2:0.5", older = "1:0.2,2:0") => {
+    const p = spawn(build("train"), ["--dir", dir, "--status", join(run, "status.json"), "--threads", "2", "--round", "0.3", "--test-games", "20", "--look-games", "0", "--max-temp", "200", "--tables", "0", "--steps", steps, "--early-steps", early, "--older-steps", older]);
     const ended = new Promise<number | null>((done) => p.on("exit", done));
     return { ended, stop: () => (p.kill("SIGTERM"), ended) };
   };
   const strengths = () => history().slice(1).map((t) => t.alpha);
-  // the early lengths of a road have a strength of their own, only in the status
-  const early = () => JSON.parse(readFileSync(join(run, "status.json"), "utf8")).earlyAlpha as number;
+  // the early lengths of a road have a strength of their own, only in the status, and those of the roads before it may stop
+  const status = () => JSON.parse(readFileSync(join(run, "status.json"), "utf8")) as { earlyAlpha: number; olderAlpha: number };
   let t = start("3:0.1,5:0.03");
   await until("five rounds", () => existsSync(join(run, "history.json")) && history().length >= 6);
   assert.equal(await t.stop(), 0);
   assert.deepEqual(strengths().slice(0, 5), [1, 1, 0.1, 0.1, 0.03]);
-  assert.equal(early(), 0.5);
+  assert.equal(status().earlyAlpha, 0.5);
+  assert.equal(status().olderAlpha, 0);
   const before = history().length;
   t = start("3:0.1,5:0.03");
   await until("another round", () => history().length > before);
@@ -256,6 +257,8 @@ test("from a given round on the trainer learns more gently, also after a restart
   for (const wrong of ["3", "3:0", "5:0.1,3:0.03", "3:0.1,", "3:2"]) {
     assert.equal(await start(wrong).ended, 2, wrong);
     assert.equal(await start("3:0.1", wrong).ended, 2, `early ${wrong}`);
+    if (wrong !== "3:0")
+      assert.equal(await start("3:0.1", "2:0.5", wrong).ended, 2, `older ${wrong}`);
   }
 });
 

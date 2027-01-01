@@ -933,7 +933,6 @@ static void check_looking_ahead(void)
     enum { BOARDS = 300 };
     road_t *R = build_road(10, 4, true), *other = build_road(11, 4, true);
     chain_seen_t *seen = calloc(1 << CHAIN_SEEN, sizeof *seen);
-    build_chain_rows();
     for (road_t *r = R; r; r = r == R ? other : NULL)
         for (size_t i = 0; i < r->ncells; i++)
             r->cells[i] = small_cell((cell_t){.w = ((next_random64(&seed) >> 32) / 4294967296.0 - 0.5) * 0.2});
@@ -1085,7 +1084,7 @@ static void check_road_learning(void)
     }
     /* Weights that start the same and learn the same stay the same, but for the rounding. That adds up over the errors, and
      * nothing takes it back quickly: in 4 bytes they were 0.002 to 0.003 apart here, ten times as far as in the 8 that they
-     * had before, and the stretches got worse with practice instead of better. */
+     * had before. */
     for (int part = 0; part < 4; part++) {
         const float from = part & 1 ? -0.1f : 0.02f, alpha = part < 2 ? 0.1f : 0.03f;
         double apart = 0;
@@ -1139,21 +1138,68 @@ static void check_road_learning(void)
     memcpy(roads, before, sizeof before);
 }
 
-/* The road that got its first tiles last learns them at a strength of their own. All others learn like the rest. */
+/* The road that got its first tiles last learns them at a strength of their own, and the roads before it at another. All
+ * longer chains learn like the rest. At a strength of 0 they stay as they are, and only bring boards to the next ones. */
 static void check_strengths(void)
 {
     road_t *before[17];
     memcpy(before, roads, sizeof before);
-    early_alpha = 0.7f;
+    static u64 boards[STAGE_MOVES];
+    early_alpha = 0.7f, older_alpha = 0.03f;
     for (int first = 1; first <= 4; first += 3) { /* the longer road has its first tiles too, or not yet */
         memset(roads, 0, sizeof roads);
         nlate = 0;
         add_late(build_road(10, 1, true));
         add_late(build_road(11, first, true));
-        OK(strength_for(&late[0], 1, 0.1f) == (first == 1 ? 0.1f : 0.7f), "the shorter road learns its first tile at %.2f", strength_for(&late[0], 1, 0.1f));
+        for (int w = 1; w < EARLY; w++)
+            OK(strength_for(&late[0], w, 0.1f) == (first == 1 ? 0.03f : 0.7f), "the shorter road learns its first %d at %.2f", w, strength_for(&late[0], w, 0.1f));
         OK(strength_for(&late[0], 4, 0.1f) == 0.1f && strength_for(&late[1], 4, 0.1f) == 0.1f, "a longer chain learns at another strength than the rest");
         OK(first > 1 || strength_for(&late[1], 3, 0.1f) == 0.7f, "the longer road learns its first tiles at %.2f", strength_for(&late[1], 3, 0.1f));
     }
+    /* 1 to 4 tiles in place and little room, so that some games end there and there is always something to learn */
+    static const u64 GAMES[] = {0x4312431214310009ULL, 0x4312431214310089ULL, 0x4312431214310789ULL, 0x4312431214316789ULL};
+    double times[2]; /* as much practice for the first tiles of the shorter road as for its last stage */
+    for (int kept = 0; kept < 2; kept++) {
+        memset(roads, 0, sizeof roads);
+        memset(late, 0, sizeof late);
+        nlate = 0;
+        early_alpha = older_alpha = 0.1f;
+        add_late(build_road(10, 1, true));
+        add_late(build_road(11, 1, true));
+        road_t *R = late[0].net;
+        R->from = 1, late[1].net->from = 4;
+        late[0].only_from_roads = true;
+        for (int i = 0; i < 1200; i++) {
+            int length = 0;
+            feed(&late[0], spawn_fast(GAMES[i & 3], &seed), &length, &seed);
+        }
+        for (int w = 1; w <= 4; w++)
+            OK(late[0].pooled[w] == 300, "%u boards with %d in place", late[0].pooled[w], w);
+        for (int i = 0; i < 2000; i++) /* so that there is something to keep */
+            practise_late(boards, 0.1f, 0.5f, &seed);
+        older_alpha = kept ? 0 : 0.1f;
+        road_cell_t *was[5];
+        long all = 0, first = 0;
+        for (int w = 1; w <= 4; w++) {
+            const size_t size = stage_cells(R, w) * sizeof *was[w];
+            memcpy(was[w] = malloc(size), R->cells + R->sets[w].at, size);
+            late[0].spent[w] = 0;
+        }
+        late[0].spent[0] = 0;
+        const long before_it = late[0].pooled[4];
+        for (int i = 0; i < 6000; i++)
+            practise_late(boards, 0.1f, 0.5f, &seed);
+        for (int w = 1; w <= 4; w++) {
+            const bool same = !memcmp(was[w], R->cells + R->sets[w].at, stage_cells(R, w) * sizeof *was[w]);
+            OK(same == (kept && w < EARLY), "strength %.1f: the weights with %d in place %s", older_alpha, w, same ? "stay" : "change");
+            free(was[w]);
+            all += late[0].spent[w], first += w < EARLY ? late[0].spent[w] : 0;
+        }
+        OK(late[0].pooled[4] > before_it + 50, "strength %.1f: only %ld new boards for the next stage", older_alpha, late[0].pooled[4] - before_it);
+        times[kept] = first / (double)(all - first);
+    }
+    OK(times[1] < 0.7 * times[0] && times[1] > 0.3, "what stays as it is gets %.2f times the practice of the rest, and %.2f when it learns", times[1], times[0]);
+    early_alpha = older_alpha = 1;
     nlate = 0;
     memcpy(roads, before, sizeof before);
 }
@@ -1336,6 +1382,7 @@ int main(int argc, char **argv)
 {
     build_rows();
     build_sets(STAGES, NSTAGES);
+    build_chain_rows();
     PART(moves);
     PART(games);
     PART(look_up);
