@@ -310,8 +310,8 @@ static int play_on(late_t *L, u64 *rng)
 /* How strongly this stage learns when the rest of the network learns at `alpha`. The first tiles of the last road that has
  * them came last, and have a strength of their own. So do those of the roads before it, because practice can make them
  * worse. Their games are so long that nearly all good moves are almost equally good, and what it learns blurs the
- * difference: after 30 million moves the 2nd step to a 32768 was made in 89% of cases at a tenth of full strength or
- * less, 88% at three tenths and 86% at full strength. At 0 they stay as they are. */
+ * difference: in 15 million moves the 2nd step to a 32768 went from 88.2% to 88.3% at a tenth of full strength, and to
+ * 86.8% at full strength. At 0 they stay as they are. */
 static float strength_for(const late_t *L, int w, float alpha)
 {
     const late_t *newest = NULL;
