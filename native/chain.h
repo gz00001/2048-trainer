@@ -458,26 +458,41 @@ static inline const road_t *road_of(uint8_t *seen, u64 *board, int *length)
     return NULL;
 }
 
-/* the same looking ahead: the chance, over every tile that can come */
-#define CHAIN_SEEN 14
+/* ---- looking ahead ----
+ * The same, over every tile that can come. `likely` is the chance of the tiles on the way to a board, and from one that
+ * is as unlikely as `unlikely` it looks no further. So it gets to look further where that matters: when few cells are
+ * empty, and after a 2. */
+static float unlikely = 0;
+#define CHAIN_SEEN 16 /* bits: how many boards a search remembers */
 typedef struct {
-    u64 board;
-    int look;
-    float chance;
+    u64 board; /* mixed with the road, its length, and how far it looked from there */
+    float chance, likely;
 } chain_seen_t;
-static float chain_after(const road_t *R, chain_seen_t *seen, u64 b, int length, int look);
-static float chain_best(const road_t *R, chain_seen_t *seen, u64 b, int length, int look, int *move)
+/* What it remembers of a board. The road and the length are part of what that means: 14 and 15 are other tiles in a
+ * longer chain. */
+static inline chain_seen_t *chain_slot(const road_t *R, chain_seen_t *seen, u64 *b, int length, int look)
+{
+    *b = (*b ^ (u64)(R->goal << 8 | look << 4 | length) * 0xD6E8FEB86659FD93ULL) * 0x9E3779B97F4A7C15ULL;
+    return &seen[*b >> (64 - CHAIN_SEEN)];
+}
+static float chain_after(const road_t *R, chain_seen_t *seen, u64 b, int length, int look, float likely);
+static float chain_best(const road_t *R, chain_seen_t *seen, u64 b, int length, int look, float likely, int *move)
 {
     float top = -1, left[4];
     if (move)
         *move = -1;
     if (!look) {
-        u64 next;
+        u64 next, key = b;
         int w;
-        int d = chain_choose(R, b, length, &next, &w, left);
+        chain_seen_t *s = chain_slot(R, seen, &key, length, 0);
+        if (!move && s->board == key)
+            return s->chance;
+        const int d = chain_choose(R, b, length, &next, &w, left);
         if (move)
             *move = d;
-        return d < 0 ? 0 : left[0] * chain_worth(R, next, w, w != length);
+        const float v = d < 0 ? 0 : left[0] * chain_worth(R, next, w, w != length);
+        *s = (chain_seen_t){key, v, 1};
+        return v;
     }
     u64 after[4];
     chain_moves(R, b, length, after);
@@ -487,7 +502,7 @@ static float chain_best(const road_t *R, chain_seen_t *seen, u64 b, int length, 
         int w = settle(R, b, &after[d], length, &left[d]);
         float v = left[d];
         if (w != DONE)
-            v *= fmaxf(chain_after(R, seen, after[d], w, look), w != length ? known(R, after[d], w) : -1);
+            v *= fmaxf(chain_after(R, seen, after[d], w, look, likely), w != length ? known(R, after[d], w) : -1);
         if (v > top) {
             top = v;
             if (move)
@@ -496,23 +511,24 @@ static float chain_best(const road_t *R, chain_seen_t *seen, u64 b, int length, 
     }
     return top < 0 ? 0 : top;
 }
-static float chain_after(const road_t *R, chain_seen_t *seen, u64 b, int length, int look)
+static float chain_after(const road_t *R, chain_seen_t *seen, u64 b, int length, int look, float likely)
 {
     if (!look)
         return chain_worth(R, b, length, false);
-    /* the length is part of what the board means: 14 and 15 are other tiles in a longer chain */
-    chain_seen_t *s = &seen[(b ^ (u64)(look << 4 | length) << 56) * 0x9E3779B97F4A7C15ULL >> (64 - CHAIN_SEEN)];
-    if (s->board == b && s->look == (look << 4 | length))
+    u64 key = b;
+    chain_seen_t *s = chain_slot(R, seen, &key, length, look);
+    if (s->board == key && s->likely >= likely)
         return s->chance;
+    const u64 empty = empty_cells(b);
+    const float part = likely / __builtin_popcountll(empty), two = 0.9f * part, four = 0.1f * part;
     float twos = 0, fours = 0;
-    u64 empty = empty_cells(b);
     for (u64 e = empty; e; e &= e - 1) {
         u64 cell = e & -e;
-        twos += chain_best(R, seen, b | cell, length, look - 1, NULL);
-        fours += chain_best(R, seen, b | cell << 1, length, look - 1, NULL);
+        twos += chain_best(R, seen, b | cell, length, two <= unlikely ? 0 : look - 1, two, NULL);
+        fours += chain_best(R, seen, b | cell << 1, length, four <= unlikely ? 0 : look - 1, four, NULL);
     }
     float v = (0.9f * twos + 0.1f * fours) / __builtin_popcountll(empty);
-    *s = (chain_seen_t){b, look << 4 | length, v};
+    *s = (chain_seen_t){key, v, likely};
     return v;
 }
 

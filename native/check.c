@@ -891,6 +891,84 @@ static void check_roads(void)
     memcpy(roads, others, sizeof others);
 }
 
+/* Looking ahead as anyone would write it down: every move, every tile that can come after it, and so on, and nothing
+ * remembered. A board that is as unlikely as `unlikely` or more is only looked at, not further ahead from it. `worth` is
+ * for each move, -1 if it can't be made. */
+static float plain_best(const road_t *R, u64 b, int length, int ahead, double likely, float worth[4])
+{
+    u64 after[4];
+    float top = -1, left, some[4];
+    chain_moves(R, b, length, after);
+    for (int d = 0; d < 4; d++) {
+        worth[d] = -1;
+        if (after[d] == b)
+            continue;
+        const int w = settle(R, b, &after[d], length, &left);
+        double v = 0;
+        int n = 0;
+        if (w != DONE && ahead) {
+            for (int k = 0; k < 16; k++)
+                n += !(after[d] >> 4 * k & 15);
+            for (int k = 0; k < 16; k++)
+                for (int tile = 1; tile <= 2 && !(after[d] >> 4 * k & 15); tile++) {
+                    const double part = (tile == 1 ? 0.9 : 0.1) / n;
+                    v += part * plain_best(R, after[d] | (u64)tile << 4 * k, w, likely * part <= unlikely ? 0 : ahead - 1, likely * part, some);
+                }
+        } else
+            v = chain_worth(R, after[d], w, false);
+        worth[d] = left * v;
+        top = fmaxf(top, worth[d]);
+    }
+    return top < 0 ? 0 : top;
+}
+static void check_looking_ahead(void)
+{
+    enum { BOARDS = 300 };
+    road_t *R = build_road(10, 4, true), *other = build_road(11, 4, true);
+    chain_seen_t *seen = calloc(1 << CHAIN_SEEN, sizeof *seen);
+    build_chain_rows();
+    for (road_t *r = R; r; r = r == R ? other : NULL)
+        for (size_t i = 0; i < r->ncells; i++)
+            r->cells[i] = small_cell((cell_t){.w = ((next_random64(&seed) >> 32) / 4294967296.0 - 0.5) * 0.2});
+    float least = 1, most = 0;
+    for (int i = 0; i < BOARDS; i++) {
+        uint8_t cells16[16];
+        u64 b = 0;
+        bool pair;
+        for (int k = 0; k < 16; k++) /* 512 256 128 64 somewhere, and small ones in about half of the other cells */
+            cells16[k] = next_random64(&seed) >> 63 ? 1 + next_random64(&seed) % 4 : 0;
+        for (int v = 6; v <= 9; v++) {
+            int k = next_random64(&seed) % 16;
+            while (cells16[k] >= 6)
+                k = (k + 1) % 16;
+            cells16[k] = v;
+        }
+        const int length = chain_of(R, cells16, &b, &pair);
+        for (int ahead = 0; ahead <= 2; ahead++)
+            for (int part = 0; part < (ahead ? 3 : 1); part++) {
+                int move;
+                float worth[4];
+                unlikely = part == 2 ? 0.05f : part ? 0.02f : 0;
+                memset(seen, 0, sizeof *seen << CHAIN_SEEN);
+                const float want = plain_best(R, b, length, ahead, 1, worth), got = chain_best(R, seen, b, length, ahead, 1, &move);
+                least = fminf(least, want), most = fmaxf(most, want);
+                OK(fabsf(got - want) < 1e-5, "board %016llx, %d ahead, unlikely is %.2f: worth %f, not %f", (long long)b, ahead, unlikely, got, want);
+                if (ahead) { /* the same board can be on the other road too, and then it means something else */
+                    const float want2 = plain_best(other, b, length, ahead, 1, worth), got2 = chain_best(other, seen, b, length, ahead, 1, &(int){0});
+                    OK(fabsf(got2 - want2) < 1e-5, "board %016llx, %d ahead on the other road: worth %f, not %f", (long long)b, ahead, got2, want2);
+                    plain_best(R, b, length, ahead, 1, worth);
+                }
+                OK(move < 0 ? fmaxf(fmaxf(worth[0], worth[1]), fmaxf(worth[2], worth[3])) < 0 : fabsf(worth[move] - want) < 1e-5, "board %016llx, %d ahead: move %d isn't the best one", (long long)b, ahead, move);
+            }
+    }
+    OK(most - least > 0.1, "all boards are worth about the same, so this says little: %f to %f", least, most);
+    unlikely = 0;
+    free(seen);
+    munmap(R->cells, R->ncells * sizeof *R->cells);
+    munmap(other->cells, other->ncells * sizeof *other->cells);
+    roads[10] = roads[11] = NULL;
+}
+
 /* A road that used to start with four tiles gets its first ones: what it knows stays, and the new part starts to learn. */
 static void check_longer_road(void)
 {
@@ -1264,6 +1342,7 @@ int main(int argc, char **argv)
     PART(files);
     PART(the_end);
     PART(roads);
+    PART(looking_ahead);
     PART(longer_road);
     PART(road_learning);
     PART(strengths);

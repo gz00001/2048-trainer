@@ -1,6 +1,6 @@
 /*
  * Checks how bot.c chooses its moves.
- *   gcc -O2 -mcpu=native -fno-strict-aliasing -o check_bot check_bot.c -lpthread -lm && ./check_bot
+ *   gcc -O2 -mcpu=native -fno-strict-aliasing -o check_bot check_bot.c -lpthread -lm && ./check_bot [PART]
  */
 #define main bot_main
 #include "bot.c"
@@ -217,11 +217,94 @@ static void check_table_moves(void)
     OK(!table_move(b, after, reward, (wall_t){15, 10}, &move, NULL) && move < 0, "a 65536 outside: not for the tables");
 }
 
+/* Looking ahead as anyone would write it down, with nothing remembered, and no further than from a board that is as
+ * unlikely as `unlikely`. Every weight that it meets for the first time gets a value. `worth` is for each move, -1 if it
+ * can't be made. */
+static float plain_move(u64 b, wall_t wall, int ahead, double likely, float worth[4])
+{
+    u64 after[4], small[4];
+    int reward[4], small_reward[4];
+    float top = 0, some[4];
+    all_moves(b, after, reward);
+    all_moves(halved(b, wall), small, small_reward);
+    for (int d = 0; d < 4; d++) {
+        double v = 0;
+        int n = 0;
+        worth[d] = -1;
+        if (!allowed(after[d], reward[d], wall))
+            continue;
+        for (int k = 0; k < 16; k++)
+            n += !cell_of(after[d], k);
+        if (ahead)
+            for (int k = 0; k < 16; k++)
+                for (int tile = 1; tile <= 2 && !cell_of(after[d], k); tile++) {
+                    const double part = (tile == 1 ? 0.9 : 0.1) / n;
+                    v += part * plain_move(after[d] | (u64)tile << 4 * k, wall, likely * part <= unlikely ? 0 : ahead - 1, likely * part, some);
+                }
+        else {
+            u32 ix[LOOKUPS];
+            look_up(halved(after[d], wall), ix);
+            for (int i = 0; i < LOOKUPS; i++) {
+                if (!cells[ix[i]].w)
+                    cells[ix[i]].w = 1 + (next_random64(&seed) >> 32) / 4294967296.0f;
+                v += cells[ix[i]].w;
+            }
+        }
+        worth[d] = small_reward[d] + v;
+        top = fmaxf(top, worth[d]);
+    }
+    return top;
+}
+static void check_looking_ahead(void)
+{
+    float least = 1e9f, most = 0;
+    mind_t m = new_mind();
+    for (int n = 0; n < 120; n++) {
+        const wall_t wall = n % 3 ? NO_WALL : (wall_t){next_random64(&seed) % 16, 14};
+        u64 b = 0;
+        for (int k = 0; k < 16; k++) { /* small tiles, and about four empty cells */
+            const u64 z = next_random64(&seed);
+            b |= (z & 3 ? 1 + (z >> 8) % 3 : 0) << 4 * k;
+        }
+        if (wall.cell >= 0)
+            b = walled(b, wall.cell, wall.label);
+        for (int ahead = 0; ahead <= 2; ahead++)
+            for (int part = 0; part < (ahead ? 3 : 1); part++) {
+                int move;
+                float worth[4];
+                unlikely = part == 2 ? 0.05f : part ? 0.02f : 0;
+                forget_positions(&m);
+                m.wall = wall;
+                const float want = plain_move(b, wall, ahead, 1, worth), got = best_move(&m, b, ahead, 1, &move);
+                OK(fabsf(got - want) < 2e-3, "board %016llx, %d ahead, unlikely is %.2f: worth %f, not %f", (long long)b, ahead, unlikely, got, want);
+                OK(move < 0 ? want == 0 : fabsf(worth[move] - want) < 2e-3, "board %016llx, %d ahead: move %d isn't the best one", (long long)b, ahead, move);
+                if (move >= 0)
+                    least = fminf(least, want), most = fmaxf(most, want);
+            }
+    }
+    unlikely = 0;
+    OK(most - least > 10, "all boards are worth about the same, so this says little: %f to %f", least, most);
+    forget_mind(&m);
+    forget_all();
+}
+
+/* how far ahead it is told to look */
+static bool told(int argc, char **argv) { return options(argc, argv, false); }
+#define TOLD(...) told(sizeof((char *[]){__VA_ARGS__}) / sizeof(char *), (char *[]){__VA_ARGS__})
+static void check_options(void)
+{
+    OK(TOLD("--games", "1", "--look", "5", "--road-look", "6", "--unlikely", "0.002"), "5 and 6 tiles ahead, as long as they are likely");
+    OK(look == 5 && road_look == 6 && unlikely == 0.002f, "looks %d and %d ahead, unlikely is %f", look, road_look, unlikely);
+    OK(TOLD("--games", "1", "--look", "2") && look == 2 && unlikely == 0, "without --unlikely it looks everywhere");
+    OK(!TOLD("--games", "1", "--look", "5") && !TOLD("--games", "1", "--road-look", "5"), "5 tiles ahead everywhere would take forever");
+    OK(!TOLD("--games", "1", "--unlikely", "1") && !TOLD("--games", "1", "--unlikely", "-1"), "that isn't a chance");
+    options(0, NULL, false);
+}
+
 /* The board as the network for a road sees it (chain.h), against the board itself: the same moves must lead to the same. */
 static void check_road(void)
 {
     int longer = 0, merged = 0, apart = 0;
-    build_chain_rows();
     for (int goal = 15; goal <= 16; goal++) {
         const road_t *R = build_road(goal, 4, false);
         for (int n = 0; n < 300000; n++) {
@@ -269,15 +352,21 @@ static void check_road(void)
     OK(longer > 1000 && merged > 1000 && apart > 1000 && apart < longer + merged, "%d longer, %d merged, %d apart", longer, merged, apart);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    int parts = 0;
     build_rows();
     build_sets(STAGES, NSTAGES); /* a network that knows nothing */
-    check_halving();
-    check_slide();
-    check_wall();
-    check_table_moves();
-    check_road();
+    build_chain_rows();
+#define PART(name) (argc < 2 || !strcmp(argv[1], #name) ? check_##name(), parts++ : 0)
+    PART(halving);
+    PART(slide);
+    PART(wall);
+    PART(table_moves);
+    PART(road);
+    PART(options);
+    PART(looking_ahead);
+    OK(parts, "there is no part called %s", argv[1]);
     printf("all good\n");
     return 0;
 }

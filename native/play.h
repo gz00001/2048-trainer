@@ -103,63 +103,78 @@ static u64 halved(u64 b, wall_t wall)
 
 /* ---- the network's move ---- */
 
-#define SEEN 14 /* bits: how many positions a search remembers */
+#define SEEN 16 /* bits: how many positions a search remembers */
 #define WON 1e9f /* a second 65536 beside the first */
 typedef struct {
-    u64 board;
-    int look;
-    float value;
+    u64 board; /* mixed with how far it looked from there */
+    float value, likely;
 } seen_t;
 typedef struct { /* what one game's moves are worked out with */
     seen_t *seen;
     wall_t wall;
     chain_seen_t *road_seen;
-    int road; /* the goal of the network that road_seen is about */
 } mind_t;
 
-static float after_move(mind_t *m, u64 b, int look);
-
-/* What the best move from here brings, its reward included; 0 if there is none. Looks `look` tiles ahead. */
-static float best_move(mind_t *m, u64 b, int look, int *move)
+/* what is remembered of a board */
+static inline seen_t *seen_slot(mind_t *m, u64 *b, int look)
 {
-    u64 after[4], small[4];
+    *b = (*b ^ (u64)(look + 1) * 0xD6E8FEB86659FD93ULL) * 0x9E3779B97F4A7C15ULL;
+    return &m->seen[*b >> (64 - SEEN)];
+}
+static float after_move(mind_t *m, u64 b, int look, float likely);
+
+/* What the best move from here brings, its reward included; 0 if there is none. Looks `look` tiles ahead, but no further
+ * from a board that is as unlikely as `unlikely` (chain.h): `likely` is the chance of the tiles on the way here. */
+static float best_move(mind_t *m, u64 b, int look, float likely, int *move)
+{
+    u64 after[4], small[4], key = b;
     int reward[4], small_reward[4], best = -1;
     float top = 0;
+    seen_t *s = NULL;
+    if (!look) {
+        s = seen_slot(m, &key, 0);
+        if (!move && s->board == key)
+            return s->value;
+    }
     all_moves(b, after, reward);
     all_moves(halved(b, m->wall), small, small_reward); /* the same moves, with rewards that fit the network's values */
+    u32 ix[4][LOOKUPS];
+    for (int d = 0; d < 4 && !look; d++)
+        if (allowed(after[d], reward[d], m->wall)) {
+            look_up(halved(after[d], m->wall), ix[d]);
+            fetch(ix[d]);
+        }
     for (int d = 0; d < 4; d++) {
+        int fresh;
         if (!allowed(after[d], reward[d], m->wall))
             continue;
-        float v = m->wall.cell >= 0 && reward[d] >= 65536 ? WON : small_reward[d] + after_move(m, after[d], look);
+        float v = m->wall.cell >= 0 && reward[d] >= 65536 ? WON : small_reward[d] + (look ? after_move(m, after[d], look, likely) : value(ix[d], &fresh));
         if (best < 0 || v > top)
             top = v, best = d;
     }
     if (move)
         *move = best;
+    if (s)
+        *s = (seen_t){key, top, 1};
     return top;
 }
-/* the network's value, or the average over every tile that can come */
-static float after_move(mind_t *m, u64 b, int look)
+/* the average over every tile that can come */
+static float after_move(mind_t *m, u64 b, int look, float likely)
 {
-    if (!look) {
-        u32 ix[LOOKUPS];
-        int fresh;
-        look_up(halved(b, m->wall), ix);
-        fetch(ix);
-        return value(ix, &fresh);
-    }
-    seen_t *s = &m->seen[(b ^ (u64)look << 60) * 0x9E3779B97F4A7C15ULL >> (64 - SEEN)];
-    if (s->board == b && s->look == look)
+    u64 key = b;
+    seen_t *s = seen_slot(m, &key, look);
+    if (s->board == key && s->likely >= likely)
         return s->value;
+    const u64 empty = empty_cells(b);
+    const float part = likely / __builtin_popcountll(empty), two = 0.9f * part, four = 0.1f * part;
     float twos = 0, fours = 0;
-    u64 empty = empty_cells(b);
     for (u64 e = empty; e; e &= e - 1) {
         u64 cell = e & -e;
-        twos += best_move(m, b | cell, look - 1, NULL);
-        fours += best_move(m, b | cell << 1, look - 1, NULL);
+        twos += best_move(m, b | cell, two <= unlikely ? 0 : look - 1, two, NULL);
+        fours += best_move(m, b | cell << 1, four <= unlikely ? 0 : look - 1, four, NULL);
     }
     float v = (0.9f * twos + 0.1f * fours) / __builtin_popcountll(empty);
-    *s = (seen_t){b, look, v};
+    *s = (seen_t){key, v, likely};
     return v;
 }
 
@@ -251,11 +266,7 @@ static int road_move(mind_t *m, const uint8_t *cells, float *its_chance)
     const road_t *R = road_of(seen, &b, &length);
     if (!R)
         return -1;
-    if (m->road != R->goal) {
-        memset(m->road_seen, 0, sizeof *m->road_seen << CHAIN_SEEN);
-        m->road = R->goal;
-    }
-    *its_chance = chain_best(R, m->road_seen, b, length, road_look, &move);
+    *its_chance = chain_best(R, m->road_seen, b, length, road_look, 1, &move);
     return move;
 }
 
@@ -265,7 +276,7 @@ static int choose(mind_t *m, u64 b, const u64 after[4], const int reward[4], boo
     int move;
     *by_table = table_move(b, after, reward, m->wall, &move, NULL);
     if (!*by_table)
-        best_move(m, b, look, &move);
+        best_move(m, b, look, 1, &move);
     return move;
 }
 

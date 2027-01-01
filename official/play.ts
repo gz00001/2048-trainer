@@ -18,6 +18,7 @@
  * --windows   how many to play at once (default 3)
  * --show      shows the first window instead of hiding it
  * --look      how many tiles the player looks ahead (default 2: about 1 ms a move)
+ * --unlikely CHANCE   it looks no further from a board that is as unlikely as this or more (default: it looks everywhere)
  * --tables    GB for the player's endgame tables (default: what they need)
  * --keep-tables FILE  keeps them there, so that a restart doesn't take a quarter of an hour
  * --work DIR  for the browsers' profiles, best in memory (default: a new folder in /dev/shm)
@@ -41,7 +42,7 @@ const { values: option, positionals: [game] } = parseArgs({
   allowPositionals: true,
   options: {
     bot: { type: "string" }, net: { type: "string" }, keep: { type: "string" }, tables: { type: "string" }, look: { type: "string", default: "2" }, work: { type: "string" },
-    "keep-tables": { type: "string" },
+    "keep-tables": { type: "string" }, unlikely: { type: "string" },
     goal: { type: "string", default: "131072" }, milestone: { type: "string", default: "65536" }, windows: { type: "string", default: "3" }, port: { type: "string", default: "8048" },
     show: { type: "boolean", default: false },
   },
@@ -77,7 +78,7 @@ process.on("SIGINT", () => end(1, "stopped"));
 /* ---- the player ---- */
 
 const socket = join(work, "bot.sock");
-const more = ["--look", option.look, "--road-look", option.look, ...(option.tables ? ["--tables", option.tables] : []), ...(option["keep-tables"] ? ["--keep-tables", option["keep-tables"]] : [])];
+const more = ["--look", option.look, "--road-look", option.look, ...(option.unlikely ? ["--unlikely", option.unlikely] : []), ...(option.tables ? ["--tables", option.tables] : []), ...(option["keep-tables"] ? ["--keep-tables", option["keep-tables"]] : [])];
 const bot = spawn(option.bot, [option.net, "--socket", socket, ...more], { stdio: ["ignore", "pipe", "inherit"] });
 bot.on("error", () => end(1, `can't start ${option.bot}`));
 bot.on("exit", () => ending || end(1, "the player has stopped"));
